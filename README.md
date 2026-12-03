@@ -155,3 +155,13 @@ Cross-compilation support for the open-source PS5 payload SDK (`-DPE_PS5_GAME=ON
 
 For development details, see [code organization](docs/CODE_ORGANIZATION.md).
 [Parasite Eve Lighting Lab](tools/lighting-editor/README.md) is a separate desktop tool for experimenting with room lighting. Download it from [Releases](https://github.com/khasinski/parasite-eve-pc/releases). Lighting profiles are not yet used in the game.
+
+<!-- gummibri-kofi -->
+## Support GUMMIBRI's port work
+
+If you would like to support GUMMIBRI's work on this fork, [buy a coffee on Ko-fi](https://ko-fi.com/gummibri). Support is optional.
+
+[<img src="https://raw.githubusercontent.com/GUMMIBRI/parasite-eve-ps5/main/docs/support/kofi.svg" alt="Scan to support GUMMIBRI on Ko-fi" width="160" height="160">](https://ko-fi.com/gummibri)
+
+https://ko-fi.com/gummibri
+<!-- /gummibri-kofi -->
