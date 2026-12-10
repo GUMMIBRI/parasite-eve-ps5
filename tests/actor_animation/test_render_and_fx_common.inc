@@ -142,6 +142,33 @@ static int original_atomic_card_write(unsigned port, const char *host) {
         if (!SDL_SaveFile(host, old, 0x2000)) valid = 0;
         MenuWidget_InitPool(); g_MenuDeferredCallback = NULL;
     }
+#ifdef PE_MODS
+    /* The real start of a save whose game style differs from the slot's: the mod layer must
+     * follow the name the manager publishes (a Clear game over a normal save, and back). */
+    if (valid) {
+        MemCardPortState *state = &g_MemCardPortStates[port];
+        memset(state, 0, sizeof(*state));
+        state->present = 1;
+        state->slots[14].state = MEMCARD_SLOT_OCCUPIED;
+        state->slots[14].titleStyleFlag = port;
+        state->fileDescriptor = -1;
+        g_SaveTitleStyleFlag = !port;
+        g_MemCardActiveState = state;
+        MenuWidget_InitPool(); g_MenuDeferredCallback = NULL;
+        Save_StartWriteSlot(port, 14);
+        if (state->nextState != 11) valid = 0;
+        state->managerState = 11;
+        for (unsigned i = 0; i < 16 && state->managerState != 3; ++i) MemCard_UpdateSaveState(port);
+        char logical[32], changed[4096];
+        snprintf(logical, sizeof(logical), g_MemCardFilenameFormatPtr, port, '0' + !port, 'O');
+        Psyz_AdjustPath(changed, logical, sizeof(changed));
+        SDL_PathInfo info;
+        if (state->managerState != 3 || !SDL_GetPathInfo(changed, &info) || SDL_GetPathInfo(host, &info)) valid = 0;
+        if (!SDL_RenamePath(changed, host)) valid = 0;
+        if (!SDL_SaveFile(host, old, 0x2000)) valid = 0;
+        MenuWidget_InitPool(); g_MenuDeferredCallback = NULL;
+    }
+#endif
     /* A staging file left by a killed process must not consume a PS1 card
      * block or become a selectable save on the next directory scan. */
     char orphan[4096];
@@ -166,6 +193,61 @@ static int original_atomic_card_write(unsigned port, const char *host) {
 static int original_card_file_services(const u8 *image);
 
 static int native_save_hook_safety(void);
+
+/* A serialization refusal must leave the busy widget through the existing
+ * failure dialog, before either port starts or replaces any card file. */
+static int native_refused_save_dialog(void) {
+    AyaBattleState aya=g_AyaBattleState;
+    MemCardPortState ports[2];memcpy(ports,g_MemCardPortStates,sizeof ports);
+    int loaded=g_MemCardLoadSucceeded,style=g_SaveTitleStyleFlag;
+    int scene=g_SceneDispatchToken,selected=g_SaveSelectedSlot,valid=1;
+    g_ResidentDataPack.directory.saveIcon=0x1000;
+    g_ResidentDataPack.directory.locationNames=0x1400;
+    g_SaveTitleStyleFlag=1;g_SceneDispatchToken=0xa8006248;
+    for(unsigned port=0;port<2;++port)for(unsigned occupied=0;occupied<2;++occupied)
+    for(unsigned fault=0;fault<3;++fault) {
+        memset(g_MemCardPortStates,0,sizeof ports);
+        for(unsigned p=0;p<2;++p)g_MemCardPortStates[p].fileDescriptor=-1;
+        MemCardPortState *state=&g_MemCardPortStates[port];
+        state->present=1;state->sequence=7;state->managerState=15;g_SaveSelectedSlot=port;
+        state->slots[0].state=occupied?MEMCARD_SLOT_OCCUPIED:0;
+        state->slots[0].metadataReady=1;
+        MemCardSaveSlot slot=state->slots[0];
+        memset(&g_AyaBattleState,0,sizeof g_AyaBattleState);
+        if(fault==0)g_AyaBattleState.action=(void *)(uintptr_t)1;
+        if(fault==1)g_AyaBattleState.attributes=(void *)(uintptr_t)1;
+        g_MemCardLoadSucceeded=0;g_McOpPending=1;g_MemCardActiveState=state;
+        MenuWidget_InitPool();Menu_CreateMemCardProgressWidget(0x45);
+        Save_StartWriteSlot(port,0);
+        if(fault==2) {
+            if(state->sequence!=7+!occupied || state->managerState!=1 ||
+               state->pendingError!=1 || state->transferSize!=0x2000 ||
+               state->nextState!=(occupied?11:4) || g_MemCardActiveState!=state ||
+               !MenuWidget_FindByModeAndSelectedBase(1,0x27))valid=0;
+            MemCard_AbortActiveOperation(state);
+            continue;
+        }
+        if(state->sequence!=7 || state->managerState!=12 || state->pendingError ||
+           g_McOpPending || g_MemCardActiveState || state->fileDescriptor!=-1 ||
+           memcmp(&slot,&state->slots[0],sizeof slot) ||
+           MenuWidget_FindByModeAndSelectedBase(1,0x27) ||
+           !MenuWidget_FindByModeAndSelectedBase(1,0x28)) {
+            fprintf(stderr,"Refused save left busy state: port=%u occupied=%u fault=%u manager=%d pending=%d\n",
+                port,occupied,fault,state->managerState,g_McOpPending);valid=0;
+        }
+        MenuWidgetNode *dialog=MenuWidget_FindByModeAndSelectedBase(1,0x28);
+        if(dialog) {
+            if(dialog->update(dialog,0x10040)!=1 ||
+               MenuWidget_FindByModeAndSelectedBase(1,0x28) ||
+               MenuWidget_FindByModeAndSelectedBase(1,0x27))valid=0;
+        }
+    }
+    MenuWidget_InitPool();g_MenuDeferredCallback=NULL;
+    memcpy(g_MemCardPortStates,ports,sizeof ports);g_AyaBattleState=aya;
+    g_MemCardLoadSucceeded=loaded;g_SaveTitleStyleFlag=style;g_SceneDispatchToken=scene;g_SaveSelectedSlot=selected;
+    if(valid)puts("Save refusal: both ports, empty/occupied slots, both invalid links leave progress for failure dialog without starting I/O; confirmation dismisses errors and valid saves still start");
+    return valid;
+}
 
 static int native_save_safety(void) {
     /* Minimal synthetic text data lets the real save-manager dialogs run
@@ -261,9 +343,19 @@ static int native_save_safety(void) {
         }
     }
     printf("Native inventory sort: %u cold-start/mode-switch cases, all modes, invalid kinds, item preservation and idempotence checked\n", sort_cases);
-    if (!native_task_relocation_safety() || !native_save_hook_safety()) valid = 0;
+    if (!native_task_relocation_safety() || !native_save_hook_safety() || !native_refused_save_dialog()) valid = 0;
     g_ResidentDataPack = saved;
     return valid ? 0 : 1;
+}
+
+static SDL_EnumerationResult SDLCALL card_test_remove_entry(void *userdata, const char *dirname, const char *name)
+{
+    char path[512]; SDL_PathInfo info;
+    snprintf(path, sizeof(path), "%s%s", dirname, name);
+    if (SDL_GetPathInfo(path, &info) && info.type == SDL_PATHTYPE_DIRECTORY)
+        SDL_EnumerateDirectory(path, card_test_remove_entry, userdata);
+    if (!SDL_RemovePath(path)) *(int *)userdata = 0;
+    return SDL_ENUM_CONTINUE;
 }
 
 static int original_card_file_services(const u8 *image)
@@ -315,6 +407,21 @@ static int original_card_file_services(const u8 *image)
     }
     if(open("bu00:missing-file",1)>=0 || read(-1,actual,1)!=-1 || write(-1,(char *)actual,1)!=-1)valid=0;
     Psyz_AdjustPathCB(NULL);
+    /* Every save the game wrote over left its old version in the slot history (card_history.h). */
+    if (image) {
+        for (unsigned port = 0; port < 2; ++port) {
+            char kept[256]; SDL_PathInfo kept_info;
+            snprintf(kept, sizeof(kept), "%s/history/slots/bu%u0-O", card_test_root, port);
+            if (!SDL_GetPathInfo(kept, &kept_info) || kept_info.type != SDL_PATHTYPE_DIRECTORY) valid = 0;
+        }
+    }
+    char history[192];
+    snprintf(history, sizeof(history), "%s/history", card_test_root);
+    if (SDL_GetPathInfo(history, &info)) {
+        int removed = 1;
+        SDL_EnumerateDirectory(history, card_test_remove_entry, &removed);
+        if (!removed || !SDL_RemovePath(history)) valid = 0;
+    }
     if(!SDL_RemovePath(card_test_root)) valid=0;
     memset(g_MemCardFileBuffer,0,sizeof(g_MemCardFileBuffer));
     if(valid)puts("Original card file ABI: both ports, exact 20-byte names, 8 KiB write/reopen/read, seek/update, directory entries and I/O errors passed");

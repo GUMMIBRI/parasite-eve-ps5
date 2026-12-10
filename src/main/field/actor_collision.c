@@ -140,6 +140,7 @@ void Entity_SetActionMode(BattleEntity *arg0, int arg1) {
     if (!table || (unsigned short)mode >= 48 || table[(unsigned short)mode] == NULL)
         return;
     action = table[(unsigned short)mode];
+    PE_HOOK(PE_HOOK_ACTION_MODE, (&(PeHookActionMode){entity, mode}));
     entity->actionMode = mode;
     entity->animFrame = 0;
     entity->animPrev.fixed = 0;
@@ -292,7 +293,19 @@ void Entity_UpdateList(void) {
     node = g_FieldActorListHead;
     while (node != 0) {
         if ((node->flags & 0x80) == 0) {
+#ifdef PE_MODS
+            const int from_x = node->base_x, from_z = node->base_z;
+            const int requested_x = node->pos_x, requested_z = node->pos_z;
+#endif
             Entity_UpdateAndRender((struct BattleEntity *)node);
+#ifdef PE_MODS
+            if (node != g_PlayerEntity && (g_GameStateFlags & 2) &&
+                (from_x != requested_x || from_z != requested_z)) {
+                PeHookMoveResolved move = {node, "floor", from_x, from_z, requested_x, requested_z,
+                                           node->pos_x, node->pos_z};
+                PE_HOOK(PE_HOOK_MOVE_RESOLVED, &move);
+            }
+#endif
         }
         node = node->next;
     }

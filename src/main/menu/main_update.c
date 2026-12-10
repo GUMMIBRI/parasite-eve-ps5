@@ -101,6 +101,18 @@ void Menu_MainUpdate(s32 arg0) {
             } else if (temp_a2 & 0x100) {
                 state0->hpAlive = temp_a1 + (state0->scaledOffense >> 1);
             }
+#if defined(PE_MODS) && PE_MODS
+            {
+                /* Local increment only: never rewrite derived rate/base stats. */
+                int before = (u16)(temp_a1 - state0->scaledOffense);
+                int increment = (int)state0->hpAlive - before;
+                PeHookAtCharge query = {state0, &increment};
+                if (increment > 0) {
+                    PE_HOOK(PE_HOOK_AT_CHARGE, &query);
+                    state0->hpAlive = (u16)(before + increment);
+                }
+            }
+#endif
             temp_a1_2 = g_ActiveActor;
             if ((temp_a1_2->exp_or_acc < temp_a1_2->maxAtk) && !(*temp_s2 & 0x2600)) {
                 temp_v0 = temp_a1_2->atbRate - 3;
@@ -113,7 +125,17 @@ void Menu_MainUpdate(s32 arg0) {
                 if (temp_v0_2 < 0x1999) {
                     temp_a1_2->atbStep = 0x1999;
                 }
+#if defined(PE_MODS) && PE_MODS
+                {
+                    int increment = temp_a1_2->atbStep;
+                    PeHookPeRecovery query = {g_ActiveActor, g_ActiveActor->exp_or_acc,
+                        temp_a1_2->maxAtk, &increment};
+                    PE_HOOK(PE_HOOK_PE_RECOVERY, &query);
+                    temp_v0_3 = g_ActiveActor->exp_or_acc + increment;
+                }
+#else
                 temp_v0_3 = g_ActiveActor->exp_or_acc + temp_a1_2->atbStep;
+#endif
                 g_ActiveActor->exp_or_acc = temp_v0_3;
                 if (temp_v0_3 >= temp_a1_2->maxAtk) {
                     temp_a1_2->atbGauge = 0xF0;
@@ -461,6 +483,7 @@ void Menu_MainUpdate(s32 arg0) {
                             temp_v1_5 = entity0;
                             temp_a0_2 = temp_v1_5->effect;
                             if ((temp_a0_2 != NULL) && (*temp_s2 & 0x4000)) {
+                                int strike_resolved = 0;
                                 temp_v1_6 = temp_v1_5->coreFlags;
                                 if ((temp_v1_6 < 0) && ((temp_a0_2->state - 1) < 2U)) {
                                     temp_v1_7 = ((unsigned int)temp_v1_6 >> 0x15) & 7;
@@ -469,6 +492,7 @@ void Menu_MainUpdate(s32 arg0) {
                                     }
                                     *temp_s2 |= 0x10000000;
                                     Entity_ResolveDropTable(var_s0);
+                                    strike_resolved = 1;
                                     D_8009D254->motionX = 0;
                                     D_8009D254->motionY = 0;
                                     D_8009D254->motionZ = 0;
@@ -496,7 +520,9 @@ void Menu_MainUpdate(s32 arg0) {
 
                                 desc_state = g_ActiveActor;
                                 temp_v1_8 = (s16) desc_state->curHP;
-                                if ((s16) desc_state->maxHP >= temp_v1_8) {
+                                /* Refresh the damage panel only for a resolved strike or an HP change. */
+                                if ((s16)desc_state->maxHP >= temp_v1_8 &&
+                                    (strike_resolved || (s16)desc_state->hpMirror != temp_v1_8)) {
                                     BattleEntity *d254;
 
                                     d254 = D_8009D254;

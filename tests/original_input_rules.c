@@ -92,7 +92,7 @@ int main(int argc,char **argv) {
 #include <stdio.h>
 #include <string.h>
 #include "../mods/host/pe_mod_host.h"
-static int save_fault, save_errors;
+static int save_fault, save_errors, mod_data_available = 1;
 static const char *mod_test_directory;
 static SDL_IOStream *ModTestOpen(const char *path, const char *mode) {
     if (save_fault == 1) { SDL_SetError("injected open failure"); return NULL; }
@@ -131,6 +131,7 @@ void pe_mod_log(const char *id, const char *format, ...) {
 }
 void pe_toast(const char *text) { (void)text; }
 int pe_mod_active(const char *id) { (void)id; return 1; }
+int pe_mod_data_available(const char *id) { return !id || mod_data_available; }
 const char *pe_mod_current(void) { return NULL; }
 void pe_mod_call_begin(const char *mod_id, const char *what, const char *detail) {
     (void)mod_id; (void)what; (void)detail;
@@ -148,6 +149,21 @@ int main(int argc, char **argv) {
     pe_menu_load_settings();
     static int enabled = 1;
     assert(!pe_menu_register_toggle(NULL, "Test option", "", &enabled, NULL));
+    static int applied=15,existing=15;
+    assert(!pe_menu_bind_setting("PE Enhancements/Bonus Points/Applied feature flags",&applied,0,15));
+    assert(!pe_menu_bind_setting("Old/Option",&existing,0,15)&&existing==7);
+    assert(pe_menu_bind_setting("Old/Option",&existing,0,15)==-1);
+    assert(pe_menu_bind_setting(NULL,&existing,0,15)==-1);
+    applied=8; /* only a confirmed apply would update the bound value */
+    /* Menu availability includes save/extension admission, even when the mod
+     * itself is running. Keep this host dependency in the standalone fixture. */
+    PeMenuRow owned = {0}; owned.mod_id = "test_mod";
+    assert(pe_menu_row_active(&owned));
+    mod_data_available = 0;
+    assert(!pe_menu_row_active(&owned));
+    owned.mod_id = NULL;
+    assert(pe_menu_row_active(&owned));
+    mod_data_available = 1;
     for (save_fault = 1; save_fault <= 5; ++save_fault) {
         int before = save_errors;
         pe_menu_save_settings();
@@ -160,7 +176,7 @@ int main(int argc, char **argv) {
     }
     save_fault = 0; pe_menu_save_settings();
     size_t bytes; char *data = SDL_LoadFile(path, &bytes);
-    assert(data && strstr(data, "Old/Option=7") && strstr(data, "Test option=1")); SDL_free(data);
+    assert(data && strstr(data, "Old/Option=7") && strstr(data, "Test option=1") && strstr(data,"Bonus Points/Applied feature flags=8")); SDL_free(data);
     assert(SDL_RemovePath(path));
     save_fault = 2; pe_menu_save_settings();
     SDL_PathInfo info; assert(!SDL_GetPathInfo(path, &info));
@@ -329,6 +345,87 @@ static void TestCardRoot(char *root, size_t size, const char *tag) {
     snprintf(host_options.user_file, sizeof(host_options.user_file), "%s/user/preferences.toml", root);
     assert(!TestChdir(root));
 }
+
+#if HOST_CARD_IMPORT_UI
+static void TestImportStoreUsesGameCards(void) {
+    char prefs[4096], root[4096], folder[4096], game_path[4096];
+    const char game_name[] = "BASLUS-006620000000A";
+    const char import_name[] = "BASLUS-006620000000B";
+    const CardProfile *profile;
+    CardStore store;
+    char *cwd = SDL_GetCurrentDirectory();
+    SDL_strlcpy(prefs, host_options.user_file, sizeof(prefs));
+    TestCardRoot(root, sizeof(root), "import-store");
+    assert(Host_ImportStore(&store, &profile));
+
+    for (int card = 0; card < CARD_PORTS; ++card) {
+        char device[64];
+        uint8_t block[CARD_BLOCK_SIZE];
+        /* Game -> Store: saves written through Host_CardPath are seen by CardStore. */
+        snprintf(device, sizeof(device), "%s:%s", CardStore_CardLabel(card), game_name);
+        assert(!Host_CardPath(game_path, device, sizeof(game_path)));
+        TestSaveFixture(game_path, (unsigned char)(0x41 + card));
+        assert(CardStore_LetterUsed(&store, card, g_CardProfileUsa.prefix, 0));
+
+        /* Store -> Game: saves imported via CardStore_WriteNew appear at Host_CardPath. */
+        memset(block, 0x61 + card, sizeof(block));
+        assert(CardStore_WriteNew(&store, g_CardProfileUsa.prefix, card, import_name, block));
+        snprintf(device, sizeof(device), "%s:%s", CardStore_CardLabel(card), import_name);
+        assert(!Host_CardPath(game_path, device, sizeof(game_path)));
+        assert(TestFileHasFill(game_path, (unsigned char)(0x61 + card)));
+    }
+    snprintf(folder, sizeof(folder), "%s/user/memory-cards/b", root);
+    assert(!CardStore_Exists(folder));
+    assert(!TestChdir(cwd));
+    SDL_free(cwd);
+    SDL_strlcpy(host_options.user_file, prefs, sizeof(host_options.user_file));
+}
+
+static void TestRecoverStray017Saves(void) {
+    char prefs[4096], root[4096], stray_dir[4200], stray_file[4260], current[4096], marker[4200];
+    char *cwd = SDL_GetCurrentDirectory();
+    SDL_strlcpy(prefs, host_options.user_file, sizeof(prefs));
+    TestCardRoot(root, sizeof(root), "recover-017-b");
+
+    /* Existing save on Card 1 Slot A must never be overwritten. */
+    assert(!Host_CardPath(current, "bu00:BASLUS-006620000000A", sizeof(current)));
+    TestSaveFixture(current, 0x11);
+
+    /* Pre-seed .legacy-imported with an older bu10 Slot A entry to prove 0.17 b/ recovery
+     * uses its own "b/" namespace and is not blocked by pre-0.17 legacy imports. */
+    snprintf(marker, sizeof(marker), "%s/user/memory-cards/.legacy-imported", root);
+    const char seed[] = "# legacy\nbu10/BASLUS-006620000000A\n";
+    assert(SDL_SaveFile(marker, seed, sizeof(seed) - 1));
+
+    /* Stray 0.17 saves in memory-cards/b/bu00 (conflicts) and memory-cards/b/bu10 (free). */
+    snprintf(stray_dir, sizeof(stray_dir), "%s/user/memory-cards/b/bu00", root);
+    assert(SDL_CreateDirectory(stray_dir));
+    snprintf(stray_file, sizeof(stray_file), "%s/BASLUS-006620000000A", stray_dir);
+    TestSaveFixture(stray_file, 0x22);
+
+    snprintf(stray_dir, sizeof(stray_dir), "%s/user/memory-cards/b/bu10", root);
+    assert(SDL_CreateDirectory(stray_dir));
+    snprintf(stray_file, sizeof(stray_file), "%s/BASLUS-006620000000A", stray_dir);
+    TestSaveFixture(stray_file, 0x33);
+
+    assert(Host_InstallCardPaths(NULL));
+
+    /* Card 1 kept its existing save; Card 2 recovered the stranded 0.17 save. */
+    assert(!Host_CardPath(current, "bu00:BASLUS-006620000000A", sizeof(current)));
+    assert(TestFileHasFill(current, 0x11));
+    assert(!Host_CardPath(current, "bu10:BASLUS-006620000000A", sizeof(current)));
+    assert(TestFileHasFill(current, 0x33));
+
+    /* If the player later deletes the recovered save, it stays deleted on the next launch. */
+    assert(SDL_RemovePath(current));
+    assert(Host_InstallCardPaths(NULL));
+    assert(!CardStore_Exists(current));
+
+    assert(!TestChdir(cwd));
+    SDL_free(cwd);
+    SDL_strlcpy(host_options.user_file, prefs, sizeof(host_options.user_file));
+}
+#endif
 
 static void TestLateCardImport(void) {
     char *cwd = SDL_GetCurrentDirectory();
@@ -688,6 +785,12 @@ static int SDLCALL DriveScreenshotModal(void *unused) {
     return 0;
 }
 
+/* A string member of the screenshot metadata, or "" (builds without downloads have no HdString). */
+static const char *TestJsonString(const cJSON *object, const char *name) {
+    const cJSON *item = cJSON_GetObjectItemCaseSensitive(object, name);
+    return cJSON_IsString(item) && item->valuestring ? item->valuestring : "";
+}
+
 static void TestScreenshotFeature(void) {
     /* 1. Screenshot binding defaults, rebinding, clearing, and TOML persistence. */
     assert(host_options.keys[HOST_SCREENSHOT_BINDING] == HOST_UNBOUND_KEY);
@@ -861,11 +964,11 @@ static void TestScreenshotFeature(void) {
 
     cJSON *meta = cJSON_ParseWithLength(json_data, json_len);
     assert(meta);
-    assert(!strcmp(HdString(meta, "issue_tag"), "Background hallucination"));
-    assert(!strcmp(HdString(meta, "note"), "seam on left door"));
+    assert(!strcmp(TestJsonString(meta, "issue_tag"), "Background hallucination"));
+    assert(!strcmp(TestJsonString(meta, "note"), "seam on left door"));
     const cJSON *bg_meta = cJSON_GetObjectItemCaseSensitive(meta, "background");
     assert(bg_meta);
-    assert(!strcmp(HdString(bg_meta, "hd_geometry_key"), expected_geom_hex));
+    assert(!strcmp(TestJsonString(bg_meta, "hd_geometry_key"), expected_geom_hex));
     const cJSON *entries_meta = cJSON_GetObjectItemCaseSensitive(bg_meta, "active_entry_keys");
     assert(cJSON_IsArray(entries_meta) && cJSON_GetArraySize(entries_meta) == 1);
     assert(!strcmp(cJSON_GetArrayItem(entries_meta, 0)->valuestring, expected_entry_hex));
@@ -926,6 +1029,7 @@ static int SDLCALL DriveFocus(void *window) {
     return 0;
 }
 
+#if PE_DESKTOP_MOD_DOWNLOADS
 /* The production boot-module downloader must reject a broken pack before
  * activation. These fixtures use the real ZIP parser, SHA and file verifier. */
 static void TestHdInstaller(void) {
@@ -967,6 +1071,7 @@ static void TestHdInstaller(void) {
     memset(&host_hd,0,sizeof(host_hd));
     puts("HD installer: SHA vectors, paths, valid extraction, ZIP CRC failure and cancellation passed");
 }
+#endif
 
 int main(int argc, char **argv) {
 #ifdef _WIN32
@@ -981,7 +1086,9 @@ int main(int argc, char **argv) {
     assert(SDL_SetHint(SDL_HINT_RENDER_DRIVER, "software"));
     assert(SDL_Init(SDL_INIT_VIDEO));
     Host_InitOptions(0);
+#if PE_DESKTOP_MOD_DOWNLOADS
     TestHdInstaller();
+#endif
     TestKeyboardLayoutLabels();
     Psyz_VideoSetVsyncMode(PSYZ_VSYNC_OFF);
     unsigned frozen = (unsigned)Psyz_VideoVSync(-1);
@@ -1017,6 +1124,10 @@ int main(int argc, char **argv) {
     snprintf(host_options.user_file, sizeof(host_options.user_file), "%s/preferences.toml", test_directory);
 
     TestUserCardMigration();
+#if HOST_CARD_IMPORT_UI
+    TestImportStoreUsesGameCards();
+    TestRecoverStray017Saves();
+#endif
     TestLateCardImport();
     TestOldCardMarker();
     snprintf(host_options.user_file, sizeof(host_options.user_file), "%s/preferences.toml", test_directory);
@@ -1250,9 +1361,11 @@ int main(int argc, char **argv) {
     Host_ProcessSettingsEvent(&speed_state, &step, NULL, NULL);
     assert(host_options.speed_factor == 2);
     step.key.scancode = SDL_SCANCODE_RIGHT;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (int factor = 3; factor <= PSYZ_SPEED_MAX; ++factor) {
         Host_ProcessSettingsEvent(&speed_state, &step, NULL, NULL);
+        assert(host_options.speed_factor == factor);
     }
+    Host_ProcessSettingsEvent(&speed_state, &step, NULL, NULL);
     assert(host_options.speed_factor == PSYZ_SPEED_MAX && !speed_state.capturing_binding);
     speed_key.type = SDL_EVENT_KEY_DOWN;
     speed_key.key.down = true;
@@ -1363,10 +1476,16 @@ int main(int argc, char **argv) {
     SDL_DestroySurface(analog_image);OverlaySurfaceRelease(&analog_surface);
 
 
+    /* HD backgrounds, pack, integrity check; modded builds add the "Mods menu" row. */
+#if defined(PE_MODS) && !defined(PE_PS5)
+    assert(Host_SettingsPureRowCount(HOST_PAGE_MODS)==4);
+#else
     assert(Host_SettingsPureRowCount(HOST_PAGE_MODS)==3);
+#endif
     char invalid_hd_value[]="-1";assert(!Host_ParseOptionValue("mods","hd_backgrounds",invalid_hd_value));
     assert(Host_ParseOptionValue("mods","hd_backgrounds","false"));assert(!host_options.hd_backgrounds);
     assert(Host_ParseOptionValue("mods","hd_backgrounds","true"));assert(host_options.hd_backgrounds);
+#if PE_DESKTOP_MOD_DOWNLOADS   /* the HD pack download's progress and cancel row */
     SDL_SetAtomicInt(&host_hd.busy,1);SDL_SetAtomicInt(&host_hd.progress,42);
     HostOverlayState mod_state={.open=1,.page=OVERLAY_PAGE_MODS,.row=1};OverlaySurface mod_surface={0};
     OverlayLayout mod_layout;OverlayComputeLayout(OVERLAY_PAGE_MODS,1280,720,&mod_layout);
@@ -1377,6 +1496,7 @@ int main(int argc, char **argv) {
         mod_layout.y+mod_layout.scale*(OVERLAY_HEADER_H+OVERLAY_ROW_H+20),1,NULL,NULL);
     assert(SDL_GetAtomicInt(&host_hd.cancel)==1);SDL_SetAtomicInt(&host_hd.cancel,0);
     assert(mod_image);char mod_image_path[4096];snprintf(mod_image_path,sizeof(mod_image_path),"%s/mod-download.bmp",test_directory);assert(SDL_SaveBMP(mod_image,mod_image_path));SDL_DestroySurface(mod_image);OverlaySurfaceRelease(&mod_surface);SDL_SetAtomicInt(&host_hd.busy,0);
+#endif
 
     /* Issue #2: All settings tabs share a fixed panel height and top Y anchor. */
     OverlayLayout base_layout = {0};

@@ -2041,6 +2041,53 @@ static int original_movie_uploads(PeDisc *disc)
     return valid;
 }
 
+/* Interrupt only the elapsed counter after an actual decoded frame. This
+ * exercises PlayVideo's early return while its MDEC/audio/display are live. */
+static int movie_early_exit_value, movie_early_exit_injected, movie_early_exit_reading;
+static void movie_early_exit_tick(void)
+{
+    if (!movie_early_exit_injected && g_DrawEnabled.bits && g_SeqElapsed >= 2) {
+        short pcm[128];
+        movie_early_exit_reading = Psyz_CdPullSamples(pcm, 64) > 0;
+        g_SeqElapsed = movie_early_exit_value;
+        movie_early_exit_injected = 1;
+    }
+}
+static int original_movie_early_exit(PeDisc *disc)
+{
+    g_CdImage = disc;
+    ResetGraph(0);
+    for (int scenario = 0; scenario < 4; ++scenario) {
+        DISPENV displays[2]; DRAWENV draws[2];
+        memcpy(displays, g_RenderDispEnvArray, sizeof(displays));
+        memcpy(draws, g_RenderDrawEnvArray, sizeof(draws));
+        g_DrawEnabled.bits = 0; g_FieldPadBits = 0;
+        g_GameStateFlagsWord = 0x400;
+        movie_early_exit_value = (scenario & 1) ? -1 : 0;
+        movie_early_exit_injected = movie_early_exit_reading = 0;
+        VSyncCallbacks(0, movie_early_exit_tick);
+        int result = MenuCard_PlayVideo(scenario / 2);
+        VSyncCallbacks(0, NULL);
+        Pe1MdecCallback callback = DecDCToutCallback(NULL);
+        short pcm[128];
+        int stopped = Psyz_CdPullSamples(pcm, 64) == 0;
+        if (!movie_early_exit_injected || (scenario >= 2 && !movie_early_exit_reading) || result || callback || !stopped ||
+            g_DrawEnabled.bits || g_GameStateFlagsWord != 0x400 ||
+            g_MenuCardScreenVideoDecodeBuffer0 || g_MenuCardScreenVideoDecodeBuffer1 ||
+            g_MenuCardScreenVideoSliceBuffer0 || g_MenuCardScreenVideoSliceBuffer1 ||
+            g_MenuCardScreenVideoVlcTable || g_MenuCardScreenVideoStreamRing ||
+            memcmp(displays, g_RenderDispEnvArray, sizeof(displays)) ||
+            memcmp(draws, g_RenderDrawEnvArray, sizeof(draws))) {
+            fprintf(stderr, "Movie early exit %d: injected=%d result=%d active=%u callback=%d stopped=%d\n",
+                    movie_early_exit_value, movie_early_exit_injected, result,
+                    g_DrawEnabled.bits, callback != NULL, stopped);
+            return 0;
+        }
+    }
+    puts("Movie early exits at zero/negative elapsed count restore display, clear all six buffers and decoder callback, and stop CD audio");
+    return 1;
+}
+
 static int original_video_stream_errors(void)
 {
     static u8 image[2352*2];
@@ -2722,7 +2769,7 @@ static int original_icon_packets(PeDisc *disc,PeDiscFile *executable)
     return valid;
 }
 
-/* Compare actual headless GPU output at every original logo VSync. */
+/* Compare native framebuffer pixels and display mode at every logo VSync. */
 static u16 title_expected_pixels[320*480],title_actual_pixels[320*480];
 static const u8 *title_logo_pixels,*title_logo_palette;
 static unsigned title_logo_frame,title_logo_failures;
@@ -2732,6 +2779,14 @@ static void title_logo_observe(void)
     if(frame>=480) {++title_logo_failures;return;}
     unsigned shade=frame<32?frame*4:frame<392?128:frame<424?(424-frame)*4:0;
     unsigned page=frame&1;
+    DISPENV displayed;
+    GetDispEnv(&displayed);
+    if(displayed.isrgb24 || displayed.disp.w!=320 || displayed.disp.h!=240) {
+        if(!title_logo_failures)
+            fprintf(stderr,"Logo frame %u has display mode RGB24=%u size=%dx%d\n",
+                    frame,displayed.isrgb24,displayed.disp.w,displayed.disp.h);
+        ++title_logo_failures;
+    }
     for(unsigned y=0;y<64;++y) for(unsigned x=0;x<256;++x) {
         unsigned packed=title_logo_pixels[y*128+x/2];
         unsigned index=(packed>>((x&1)*4))&15;
@@ -2922,7 +2977,7 @@ static int original_title_screen(PeDisc *disc)
     CdRom_BindImage(NULL,NULL);g_GameState.flags=flags;g_PeImageBaseLba=base;
     g_PeImageMountFlags=modes;g_GameState.scene_audio=audio;
     if(valid) puts("Original title screen: all 480 logo frames match full framebuffer pixels, both RGB24 backgrounds and 1048 input/node/fade/render frames match USA MIPS headlessly");
-    else fprintf(stderr,"Original title screen failed: %u frames, %u pixel mismatches\n",title_logo_frame,title_logo_failures);
+    else fprintf(stderr,"Original title screen failed: %u frames, %u pixel/display mismatches\n",title_logo_frame,title_logo_failures);
     return valid;
 }
 
@@ -3375,3 +3430,95 @@ static int original_spu_register_serialization(void)
     return valid;
 }
 
+
+#if defined(PE_MELEE_PROTOTYPE) && defined(PE_MODS)
+#include "pe1/battle_runtime.h"
+#include "pe1/item_ids.h"
+#include "../mods/host/pe_mod_menu.h"
+static int prototype_melee_damage_rules(const char *directory) {
+    char settings[4096],prefs[4096];
+    if(!SDL_CreateDirectory(directory))return 0;
+    snprintf(settings,sizeof(settings),"%s/pe_mods.ini",directory);
+    snprintf(prefs,sizeof(prefs),"%s/parasite-eve.toml",directory);
+    FILE *f=fopen(settings,"w");if(!f)return 0;
+    fputs("Manage mods/All mods=1\nManage mods/Melee Combat=1\n",f);fclose(f);
+    PeHookInit init={0,prefs};if(pe_host_init(&init))return 0;
+    if(!pe_mod_is_running("pe_melee"))return 0;
+    int *rear=NULL,*follow=NULL;
+    for(int i=0;i<pe_menu_row_count();++i){
+        PeMenuRow *row=pe_menu_row(i);
+        if(!row->mod_id || strcmp(row->mod_id,"pe_melee"))continue;
+        if(!strcmp(row->label,"Rear hit bonus"))rear=row->value;
+        if(!strcmp(row->label,"Flank follow-up"))follow=row->value;
+    }
+    if(!rear || !follow)return 0;
+    *follow=0;*rear=1;
+    Combatant actor={0};EnemyCombatant enemy={0};BattleEntity aya={0},target={0};BattleAction action={0};
+    g_ActiveActor=&actor;g_PlayerEntity=(FieldActor *)&aya;actor.action=&action;
+    action.actionCode.actionId=8;target.core=&enemy;enemy.hpAlive=10000;
+    target.posZ.fixed=100<<16;g_AyaSaveState.equipped_weapon_slot=0;
+    g_InventoryRuntime.slots[0]=ITEM_CLUB_1;
+    unsigned checked=0;
+    for(int yaw=0;yaw<4096;yaw+=1){
+        target.facingAngle=yaw;
+        int angle=Battle_CalcRelativeAngle(&aya,&target)&4095;if(angle>2048)angle=4096-angle;
+        for(int damage=1;damage<=25;damage+=1){
+            int expected=damage+(angle>=1366?damage/4:0);
+            if(Battle_MeleeOnDamage(&target,damage)!=expected)return 0;
+            ++checked;
+        }
+    }
+    /* Both plain item IDs and per-instance equipment records identify every club. */
+    for(int club=ITEM_CLUB_1;club<=ITEM_CLUB_5;++club){
+        g_InventoryRuntime.equipment[0].itemId=club;
+        for(int instance=0;instance<2;++instance){
+            g_InventoryRuntime.slots[0]=instance?0x100:club;
+            for(int yaw=0;yaw<4096;yaw+=127){
+                target.facingAngle=yaw;
+                int angle=Battle_CalcRelativeAngle(&aya,&target)&4095;
+                if(angle>2048)angle=4096-angle;
+                if(Battle_MeleeOnDamage(&target,23)!=(angle>=1366?28:23))return 0;
+            }
+        }
+    }
+    *rear=0;
+    for(int yaw=0;yaw<4096;yaw+=127){
+        target.facingAngle=yaw;
+        if(Battle_MeleeOnDamage(&target,23)!=23)return 0;
+    }
+    *rear=1;g_InventoryRuntime.slots[0]=0;
+    for(int yaw=0;yaw<4096;yaw+=127){
+        target.facingAngle=yaw;
+        if(Battle_MeleeOnDamage(&target,23)!=23)return 0;
+    }
+    /* Offers expire after 24 battle updates and must never follow dead, removed or reused actors. */
+    *follow=1;g_InventoryRuntime.slots[0]=ITEM_CLUB_2;actor.curHP=100;
+    actor.followUpAngleActionModes[1]=8;aya.actionMode=4;
+    g_FieldActorListHead=(FieldActor *)&target;
+    g_BattleActionQueueCount=1;g_BattleActionIndex=0;
+    g_BattleActionQueue[0].actor=&target;g_BattleActionQueue[0].command=1;
+    for(int yaw=0;yaw<4096;++yaw){
+        target.facingAngle=yaw;
+        int angle=Battle_CalcRelativeAngle(&aya,&target)&4095;if(angle>2048)angle=4096-angle;
+        if(angle>=683 && angle<1366)break;
+    }
+    for(int test=0;test<5;++test){
+        Battle_MeleeResetEncounter();enemy.hpAlive=10000;target.core=&enemy;
+        g_FieldActorListHead=(FieldActor *)&target;g_BattleModeState=0;
+        g_BattleFrameCounter=100;g_FieldPadPressed=0;
+        if(Battle_MeleeOnDamage(&target,20)!=20)return 0;
+        g_BattleFrameCounter=test==0?123:124;
+        EnemyCombatant replacement=enemy;
+        if(test==2)enemy.hpAlive=0;
+        if(test==3)g_FieldActorListHead=NULL;
+        if(test==4)target.core=&replacement;
+        /* Only the first case is still inside the offer window. */
+        if(test>1)g_BattleFrameCounter=101;
+        g_FieldPadPressed=0x200;Battle_MeleeUpdate();
+        if(!!(g_FieldPadPressed&0x200)!=(test!=0))return 0;
+        Battle_MeleeResetEncounter();
+    }
+    printf("Melee: %u rear rounding/angle cases, disabled bonus and non-club invariance passed\n",checked);
+    return 1;
+}
+#endif
