@@ -1,4 +1,5 @@
 #include "common.h"
+#include "pe1/pe_image.h"
 #include "pe_hooks.h"
 #include "pe1/field_sprite_state.h"
 #include "pe1/akao_send.h"
@@ -211,6 +212,25 @@ int Script_OpenSaveLoadMenu(int **arg0) {
     ScriptNode *node;
     int flags;
     uintptr_t cursor;
+
+    if (PE_JAPAN) {
+        /* The Japanese release: the first pass marks the node and runs the opcode again next
+         * frame; the second opens the menu and lets the script go on in the same frame. */
+        if (state->flags & 0x1000) return 1;
+        node = g_ScriptNodePool;
+        if (!(node->flags & 0x20)) {
+            node->flags |= 0x20;
+            node->active = 1;
+            g_ScriptCursorAddress -= 0xC;
+            return 0;
+        }
+        Render_BeginSceneLoad();
+        Menu_OpenSaveLoadEntryPoint(**saved);
+        state->flags |= 0x9000;
+        g_GameStateFlags |= 4;
+        g_ScriptNodePool->flags &= 0xFFDF;
+        return 1;
+    }
 
     if (!(state->flags & 0x1000)) {
 
@@ -592,6 +612,19 @@ ScriptCursorValue g_ScriptCursorValue;
 
 int Script_JumpToEntityOffset(int **arg0)
 {
+#if PE_MODS
+    const FieldActor *actor = g_CurrentEntity;
+    if ((g_GameStateFlags & 2) && actor->script_base && actor != g_PlayerEntity) {
+        PeHookBattleScriptBranch query = {actor, (const unsigned char *)g_ScriptCursor, *arg0[0]};
+        if (PE_HOOK(PE_HOOK_BATTLE_SCRIPT_BRANCH, &query) && query.branch_word >= 0) {
+            unsigned word = (unsigned)(((uintptr_t)query.next_instruction - (uintptr_t)actor->script_base) / 2);
+            g_ScriptCursorAddress = (uintptr_t)(actor->script_base + (unsigned)query.branch_word * 2u);
+            PE_HOOK(PE_HOOK_ENEMY_AI_DECISION,
+                    (&(PeHookEnemyAiDecision){actor, PE_ENEMY_AI_RANGE_FALLBACK, word, 0, 0}));
+            return 1;
+        }
+    }
+#endif
     g_ScriptCursor = (u32 *)(g_CurrentEntity->script_base + (*arg0[0] * 2));
     return 1;
 }
@@ -614,6 +647,23 @@ int Entity_MarkCurrentNodeFree(int **unused) {
 }
 
 int Script_AssignValue(int **arg0) {
+#if PE_MODS
+    const FieldActor *actor = g_CurrentEntity;
+    if ((g_GameStateFlags & 2) && actor->script_base && actor != g_PlayerEntity) {
+        PeHookBattleScriptAssign query = {actor, (const unsigned char *)g_ScriptCursor, -1, *arg0[1]};
+        if (PE_HOOK(PE_HOOK_BATTLE_SCRIPT_ASSIGN, &query)) {
+            if (query.branch_word < 0) {
+                *arg0[0] = query.value;
+                return 1;
+            }
+            unsigned word = (unsigned)(((uintptr_t)query.next_instruction - (uintptr_t)actor->script_base) / 2);
+            g_ScriptCursorAddress = (uintptr_t)(actor->script_base + (unsigned)query.branch_word * 2u);
+            PE_HOOK(PE_HOOK_ENEMY_AI_DECISION,
+                    (&(PeHookEnemyAiDecision){actor, PE_ENEMY_AI_APPROACH, word, 0, 0}));
+            return 1;
+        }
+    }
+#endif
     *arg0[0] = *arg0[1];
     return 1;
 }

@@ -1,4 +1,6 @@
 #include "common.h"
+#include "pe1/pe_image.h"
+#include "pe1/text_render.h"
 #include "pe1/draw_state.h"
 #include "pe1/game_state.h"
 #include "pe1/inventory.h"
@@ -11,6 +13,7 @@
 #include "pe1/menu_dialog.h"
 #include "pe1/menu_flags.h"
 #include "pe1/menu_inventory.h"
+#include "pe1/menu_item_list_input.h"
 #include "pe1/menu_item_rows.h"
 #include "pe1/Menu_MemCardProgress_externs.h"
 #include "pe_hooks.h"
@@ -21,6 +24,8 @@
 #include "pe1/menu_widget.h"
 #include "pe1/save.h"
 #include "pe1/text.h"
+/* The Japanese release's spell panel shape (0x80091E14; the USA panel uses a 0x1C node instead). */
+static u8 g_MenuSpellInfoPanelPointsJapanese[32] = {0x00,0x00,0xD0,0x00,0x00,0x24,0xD0,0x24,0x00,0x46,0xD0,0x46,0xFF,0x00,0x01,0x00,0x02,0x02,0x03,0x02,0x04,0xFF,0x02,0x03,0x04,0x05,0x01,0x03,0x03,0x05,0xFF,0x00};
 
 /* Shared state of the original menu panels and save dialogs. */
 int g_SaveSelectedSlotState;
@@ -33,6 +38,41 @@ extern int g_MenuActiveItemList;
 extern MenuConfirmCallback g_MenuConfirmCallback;
 extern void (*g_MenuDeferredCallback)(void);
 u8 g_MenuTwoLineDialogText[2][64];
+
+/* A message box line a language pack split (PE_TEXT_LINE_BREAK: too wide for the screen at full
+ * size) is drawn on two, and the box grows a line taller. [0] and [1]: the rest of the notification
+ * box's line and of its second copy's (mode 0x3D); [2] and [3]: the rest of each line of the
+ * two-line box. English has no break, so its boxes are as they were. */
+static u8 s_MenuDialogNextLine[4][64];
+
+int Menu_LineBreakOffset(const u8 *text, int size) {
+    int i;
+    for (i = 0; i < size && text[i] != 0xFF; i += text[i] == 0xF1 ? 4 : text[i] >= 0xFA ? 2 : 1) {
+        if (PeText_LineBreakAt(text + i, (unsigned)(size - i))) {
+            return i + 4 < size && text[i + 4] != 0xFF ? i : -1;
+        }
+    }
+    return -1;
+}
+
+/* Ends `line` at its line break and copies what follows to `next`. 1 when that left a second line;
+ * a break with nothing after it is dropped. */
+static int Menu_SplitDialogLine(u8 *line, u8 *next) {
+    int i, cut = Menu_LineBreakOffset(line, 64);
+    next[0] = 0xFF;
+    if (cut < 0) {
+        for (i = 0; i < 60 && line[i] != 0xFF; i += line[i] == 0xF1 ? 4 : line[i] >= 0xFA ? 2 : 1) {
+            if (PeText_LineBreakAt(line + i, (unsigned)(64 - i))) {
+                line[i] = 0xFF;
+                break;
+            }
+        }
+        return 0;
+    }
+    Text_CopyFFTerminatedBytes(next, line + cut + 4);
+    line[cut] = 0xFF;
+    return 1;
+}
 extern int g_MenuEquipMode;
 extern unsigned char *g_MenuItemIconGlyphTable;
 extern int g_MenuItemPrimListHandles[2];
@@ -64,7 +104,8 @@ void Menu_CreateParasiteSpellInfoPanel(int arg0) {
     if (MenuWidget_FindByModeAndSelectedBase(1, 0x1E) == 0) {
         widget = MenuWidget_CreateSimpleNode(0x1E, 0, 0, 0);
         widget->draw = Menu_DrawParasiteSpellInfoPanel;
-        MenuWidget_CreateSimpleNode(0x1C, 0, 0, 0);
+        if (PE_JAPAN) widget->appearance.gradientPoints = g_MenuSpellInfoPanelPointsJapanese;
+        else MenuWidget_CreateSimpleNode(0x1C, 0, 0, 0);
     }
 
     g_MenuSpellInfoId = arg0;
@@ -76,7 +117,8 @@ void Menu_DrawParasiteSpellInfoPanel(MenuWidgetNode *unused) {
     Draw_OffsetCursor(0, 0x10);
     Draw_PrintCenteredText(Text_LookupTable8(g_MenuSpellInfoId + 0xEB));
     Draw_OffsetCursor(2, 0x14);
-    Draw_PrintRawText(Text_LookupTableC(g_MenuSpellInfoId + 0xEB));
+    if (PE_JAPAN) Draw_PrintTextWrapped(Text_LookupTableC(g_MenuSpellInfoId + 0xEB), 0xAA);
+    else Draw_PrintRawText(Text_LookupTableC(g_MenuSpellInfoId + 0xEB));
 }
 
 void Menu_CreateContextHelpPanel(void) {
@@ -255,7 +297,7 @@ void Menu_DrawContextHelpText(MenuWidgetNode *panel)
             break;
         case 36:
             if (MemCard_PollTransferDelay()) {
-                Draw_OffsetCursor(6, 5);
+                Draw_OffsetCursor(PE_JAPAN ? 4 : 6, 5);
                 Draw_PrintTextById(0x4C);
                 Draw_OffsetCursor(0, 0x10);
                 Draw_PrintTextById(0x4D);
@@ -271,7 +313,7 @@ void Menu_DrawContextHelpText(MenuWidgetNode *panel)
             if (g_McDialogMode) {
                 if (g_MenuMemCardConfirmPending) {
                     Draw_SetTextDimmed(0);
-                    Draw_OffsetCursor(6, 5);
+                    Draw_OffsetCursor(PE_JAPAN ? 4 : 6, 5);
                     Draw_PrintTextById(0x58);
                     Draw_OffsetCursor(0, 0x10);
                     Draw_PrintTextById(0x59);
@@ -284,7 +326,7 @@ void Menu_DrawContextHelpText(MenuWidgetNode *panel)
             break;
         case 39:
             Draw_SetTextDimmed(0);
-            Draw_OffsetCursor(6, 5);
+            Draw_OffsetCursor(PE_JAPAN ? 4 : 6, 5);
             Draw_PrintTextById(0x50);
             Draw_OffsetCursor(0, 0x10);
             Draw_PrintTextById(0x51);
@@ -338,11 +380,13 @@ void Menu_DrawContextHelpText(MenuWidgetNode *panel)
             break;
         }
     }
-    if (text != 0) {
-        Draw_OffsetCursor(6, 5);
+    if (text != 0 || (current && (current->selected_base == 2 || current->selected_base == 3))) {
+        Draw_OffsetCursor(PE_JAPAN ? 4 : 6, 5);
         PE_HOOK(PE_HOOK_HELP_TEXT, &text);
-        Draw_PrintRawText(text);
-        Draw_SetColor(0x808080);
+        if (text != 0) {
+            Draw_PrintRawText(text);
+            Draw_SetColor(0x808080);
+        }
     }
 }
 
@@ -369,7 +413,17 @@ void Menu_CreateNotificationDialog(int message, int suffix) {
     if (suffix) {
         Text_AppendFFTerminatedBytes(text, Text_LookupTable4(suffix));
     }
-    width = Draw_MeasureTextWidth(text) < 100 ? 100 : Draw_MeasureTextWidth(text);
+    if (Menu_SplitDialogLine(text, s_MenuDialogNextLine[alternate])) {
+        parent->visible_rows += 0xE;
+        child->y += 0xE;
+    }
+    width = Draw_MeasureTextWidth(text);
+    if (width < Draw_MeasureTextWidth(s_MenuDialogNextLine[alternate])) {
+        width = Draw_MeasureTextWidth(s_MenuDialogNextLine[alternate]);
+    }
+    if (width < 100) {
+        width = 100;
+    }
     parent->grid_width = width + 20;
     parent->x = (300 - width) >> 1;
     child->x = parent->grid_width - 68;
@@ -384,12 +438,15 @@ void Menu_CloseNotificationDialogs(void) {
 void Menu_DrawNotificationText(MenuWidgetNode *node) {
     u8 *text;
 
+    int alternate = node->selected_base == 0x3D;
+
     Draw_OffsetCursor(0, 0xA);
-    text = g_MenuTwoLineDialogText[0];
-    if (node->selected_base == 0x3D) {
-        text += 0x40;
-    }
+    text = g_MenuTwoLineDialogText[alternate];
     Draw_PrintCenteredText(text);
+    if (s_MenuDialogNextLine[alternate][0] != 0xFF) {
+        Draw_OffsetCursor(0, 0xE);
+        Draw_PrintCenteredText(s_MenuDialogNextLine[alternate]);
+    }
 }
 
 void Menu_CreateTwoLineDialog(int line0_id, int line1_id) {
@@ -398,7 +455,7 @@ void Menu_CreateTwoLineDialog(int line0_id, int line1_id) {
     u8 *line0;
     u8 *line1;
     u8 *text;
-    int width;
+    int width, extra;
     parent = MenuWidget_CreateSimpleNode(0x28, MenuWidget_GetCurrentNode(), 0, 1);
     child = MenuWidget_CreateNode(0x28, parent, parent);
 
@@ -417,13 +474,18 @@ void Menu_CreateTwoLineDialog(int line0_id, int line1_id) {
     line1 = line0 + 0x40;
     Text_CopyFFTerminatedBytes(line1, text);
 
+    extra = (Menu_SplitDialogLine(line0, s_MenuDialogNextLine[2]) +
+             Menu_SplitDialogLine(line1, s_MenuDialogNextLine[3])) * 0xE;
+
     width = MAX(100, MAX(Draw_MeasureTextWidth(g_MenuTwoLineDialogText[0]),
                          Draw_MeasureTextWidth(g_MenuTwoLineDialogText[1])));
+    width = MAX(width, MAX(Draw_MeasureTextWidth(s_MenuDialogNextLine[2]),
+                           Draw_MeasureTextWidth(s_MenuDialogNextLine[3])));
     parent->grid_width = width + 0x14;
     parent->x = (0x12C - width) >> 1;
-    parent->visible_rows += 0xE;
+    parent->visible_rows += 0xE + extra;
     child->x = parent->grid_width - 0x44;
-    child->y += 0xE;
+    child->y += 0xE + extra;
 
     MenuInput_InitQueue();
 }
@@ -431,8 +493,16 @@ void Menu_CreateTwoLineDialog(int line0_id, int line1_id) {
 void Menu_DrawTwoLineDialogText(MenuWidgetNode *unused) {
     Draw_OffsetCursor(0, 0xA);
     Draw_PrintCenteredText(g_MenuTwoLineDialogText[0]);
+    if (s_MenuDialogNextLine[2][0] != 0xFF) {
+        Draw_OffsetCursor(0, 0xE);
+        Draw_PrintCenteredText(s_MenuDialogNextLine[2]);
+    }
     Draw_OffsetCursor(0, 0xE);
     Draw_PrintCenteredText(g_MenuTwoLineDialogText[1]);
+    if (s_MenuDialogNextLine[3][0] != 0xFF) {
+        Draw_OffsetCursor(0, 0xE);
+        Draw_PrintCenteredText(s_MenuDialogNextLine[3]);
+    }
 }
 
 void Menu_SetDeferredCallback(void (*callback)(void)) {
@@ -793,6 +863,7 @@ void Menu_StepItemGrid2(void) {
     int mode;
     int width;
     int height;
+    int cut = -1;
 
     if (g_McDialogMode != 0) {
         if (MenuWidget_FindByModeAndSelectedBase(1, 0x2A) != 0) {
@@ -836,16 +907,23 @@ void Menu_StepItemGrid2(void) {
             /* Recompute the buffer address at each measurement. */
             (text_buf = &g_MenuItemLabelBuffer[0x40]);
             width = Draw_MeasureTextWidth(text_buf);
+            cut = Menu_LineBreakOffset(text_buf, 64);
+            if (cut >= 0) {
+                /* a language pack's line break: the card's name on one line, the notice under it */
+                text_buf[cut] = 0xFF;
+                width = Draw_MeasureTextWidth(text_buf);
+                text_buf[cut] = 0xF1;
+                if (width < Draw_MeasureTextWidth(text_buf + cut + 4)) {
+                    width = Draw_MeasureTextWidth(text_buf + cut + 4);
+                }
+            }
             if (width < 0x78) {
                 width = 0x78;
-            } else {
-                (text_buf = &g_MenuItemLabelBuffer[0x40]);
-                width = Draw_MeasureTextWidth(text_buf);
             }
         }
 
         panel->grid_width = width + 0x14;
-        panel->visible_rows = 0x42;
+        panel->visible_rows = cut >= 0 ? 0x42 + 0xE : 0x42;
         panel->x = (0x12C - width) >> 1;
         option_node->x = (panel->grid_width - 0x80) >> 1;
         height = panel->visible_rows;
@@ -893,6 +971,125 @@ void Menu_OpenSaveLoadEntryPoint(s32 arg0) {
 #define NULL ((void *)0)
 
 void Menu_DrawSaveMetadataPreview(MenuWidgetNode *unused);
+
+static u8 *s_staged_rename_buf;
+static MenuStagedRenameCallback s_staged_rename_done;
+static void *s_staged_rename_ctx;
+static MenuWidgetNode *s_staged_rename_roots[3];
+static MenuWidgetNode *s_staged_rename_return_node;
+static int s_staged_rename_had_flag;
+
+static void Menu_FinishStagedRename(int confirmed) {
+    MenuStagedRenameCallback cb = s_staged_rename_done;
+    void *ctx = s_staged_rename_ctx;
+    u8 *buf = s_staged_rename_buf;
+    MenuWidgetNode *ret = s_staged_rename_return_node;
+    MenuWidgetNode *r0 = s_staged_rename_roots[0];
+    MenuWidgetNode *r1 = s_staged_rename_roots[1];
+    MenuWidgetNode *r2 = s_staged_rename_roots[2];
+    int had_flag = s_staged_rename_had_flag;
+
+    s_staged_rename_buf = NULL;
+    s_staged_rename_done = NULL;
+    s_staged_rename_ctx = NULL;
+    s_staged_rename_roots[0] = NULL;
+    s_staged_rename_roots[1] = NULL;
+    s_staged_rename_roots[2] = NULL;
+    s_staged_rename_return_node = NULL;
+    s_staged_rename_had_flag = 0;
+
+    if (r2 != NULL) MenuWidget_DestroyNodeRecursive(r2);
+    if (r1 != NULL) MenuWidget_DestroyNodeRecursive(r1);
+    if (r0 != NULL) MenuWidget_DestroyNodeRecursive(r0);
+    g_MenuRenameTargetRecord = NULL;
+    if (!had_flag) {
+        g_GameStateFlagsWord &= ~0x8000;
+    }
+    if (ret != NULL) {
+        MenuWidget_SetCurrentNode(ret);
+    }
+    if (confirmed) {
+        Menu_PlayConfirmSound();
+    } else {
+        Menu_PlayCancelSound();
+    }
+    if (cb != NULL) {
+        cb(confirmed, confirmed ? buf : NULL, ctx);
+    }
+}
+
+void Menu_OpenStagedRenameScreen(ItemDataRecord *record, unsigned char *buffer,
+                                 const unsigned char *initial_text,
+                                 MenuStagedRenameCallback on_done, void *ctx) {
+    u8 *var_v1;
+    s32 temp_v0_5;
+    MenuWidgetNode *root0;
+    MenuWidgetNode *root1;
+    MenuWidgetNode *root2;
+    MenuWidgetNode *var_a3;
+
+    if (record == NULL || buffer == NULL || s_staged_rename_buf != NULL) {
+        return;
+    }
+
+    s_staged_rename_return_node = MenuWidget_GetCurrentNode();
+    s_staged_rename_had_flag = (g_GameState.flags & 0x8000) != 0;
+
+    root0 = MenuWidget_CreateSimpleNode(0x17, 0, 0, 0);
+    root0->update = Menu_StepNameEntryAlt;
+    temp_v0_5 = Save_GetMetadataWindowIndex();
+    var_v1 = g_MenuRenamePanelPointsWindow0;
+    if (temp_v0_5 != 0) {
+        var_v1 = g_MenuRenamePanelPointsWindow1;
+    }
+    root0->appearance.gradientPoints = var_v1;
+    if (Save_GetMetadataWindowIndex() != 0) {
+        var_a3 = MenuWidget_CreateNode(0x18, root0, root0);
+        var_a3->draw = &Menu_DrawMemCardSlot2List;
+        var_a3->y = (var_a3->y - 0x34);
+        var_a3 = MenuWidget_CreateNode(0x19, root0, root0);
+        var_a3->draw = &Menu_DrawMemCardSlot3List;
+        var_a3->y = (var_a3->y - 0x34);
+    } else {
+        (MenuWidget_CreateNode(0x17, root0, root0))->draw = &Menu_DrawMemCardSlot1List;
+        (MenuWidget_CreateNode(0x18, root0, root0))->draw = &Menu_DrawMemCardSlot2List;
+        var_a3 = MenuWidget_CreateNode(0x19, root0, root0);
+        var_a3->draw = &Menu_DrawMemCardSlot3List;
+    }
+    var_a3->cursor_x = -1;
+
+    root1 = MenuWidget_CreateSimpleNode(0x11, MenuWidget_FindByModeAndSelectedBase(2, 0x17), 0, 0);
+    var_a3 = MenuWidget_CreateNode(0x11, root1, root1);
+    root1->update = Menu_StepNameEntry;
+    var_a3->draw = &Menu_DrawItemIconList;
+    var_a3->cursor_x = 0;
+    var_a3->cursor_y = 0;
+    MenuWidget_SetCurrentNode(var_a3);
+
+    root2 = MenuWidget_CreateSimpleNode(0x1A, 0, 0, 0);
+    root2->draw = &Menu_DrawSaveMetadataPreview;
+
+    s_staged_rename_roots[0] = root0;
+    s_staged_rename_roots[1] = root1;
+    s_staged_rename_roots[2] = root2;
+    s_staged_rename_buf = buffer;
+    s_staged_rename_done = on_done;
+    s_staged_rename_ctx = ctx;
+
+    g_MenuRenameTargetRecord = record;
+    Save_SelectCustomMetadataBuffer(record, buffer);
+    if (initial_text != NULL && initial_text[0] != 0xFF) {
+        int i = 0;
+        while (i < 15 && initial_text[i] != 0xFF) {
+            buffer[i] = initial_text[i];
+            i++;
+        }
+        buffer[i] = 0xFF;
+    } else {
+        Save_LoadMetadataWindowText();
+    }
+    g_GameState.flags |= 0x8000;
+}
 
 void Menu_OpenRenameScreen(s32 arg0) {
     u8 *var_v1;
@@ -952,10 +1149,15 @@ void Menu_DrawSaveMetadataPreview(MenuWidgetNode *unused) {
     (void) frame_pad;
     if (g_MenuRenameTargetRecord != NULL) {
         Draw_OffsetCursor(0x1C, 0xC);
-        Menu_CursorRenderData(g_MenuRenameTargetRecord);
-        text = g_CursorRenderMetadataWindows[0].text;
-        if (g_MenuRenameTargetRecord->kind == ITEM_KIND_ARMOR) {
-            text = g_CursorRenderMetadataWindows[1].text;
+        if (s_staged_rename_buf != NULL) {
+            Menu_DrawSlotRow(g_MenuRenameTargetRecord, s_staged_rename_buf);
+            text = s_staged_rename_buf;
+        } else {
+            Menu_CursorRenderData(g_MenuRenameTargetRecord);
+            text = g_CursorRenderMetadataWindows[0].text;
+            if (g_MenuRenameTargetRecord->kind == ITEM_KIND_ARMOR) {
+                text = g_CursorRenderMetadataWindows[1].text;
+            }
         }
         Draw_OffsetCursor(Draw_MeasureTextWidth(text) + 0x14, 0xC);
     } else {
@@ -969,8 +1171,8 @@ void Menu_DrawSaveMetadataPreview(MenuWidgetNode *unused) {
     lastSlot = remaining - 1;
     if (remaining != 0) {
         do {
-            Draw_EmitWipeBarRect(9, 4, 0);
-            Draw_OffsetCursor(0xB, 0);
+            Draw_EmitWipeBarRect(PE_JAPAN ? 12 : 9, 4, 0);   /* 12 px cells, 14 px pitch in Japanese */
+            Draw_OffsetCursor(PE_JAPAN ? 0xE : 0xB, 0);
             lastSlot -= 1;
         } while (lastSlot != -1);
     }
@@ -1017,13 +1219,18 @@ int Menu_StepNameEntry(MenuWidgetNode *parent, unsigned int flags)
             index = page->cursor_y + 0x73;
         text = Text_LookupTable4(index);
         g_MenuItemIconGlyphTable = text;
-        Save_AppendMetadataChar(text[MenuWidget_GridCellIndex(node)]);
+        {
+            const u8 *letter = PeText_NthLetter(text, (unsigned)MenuWidget_GridCellIndex(node));
+            if (letter) Save_AppendMetadataLetter(letter, PeText_LetterBytes(letter));
+        }
         Menu_PlayConfirmSound();
     } else if (flags & 0x40) {
         if (Save_DeleteMetadataChar())
             Menu_PlayCancelSound();
         else
             Menu_PlayErrorSound();
+    } else if (s_staged_rename_buf != NULL && (flags & 0x10)) {
+        Menu_FinishStagedRename(0);
     } else if (flags & 0x800) {
         if (node->selected_base != 25) {
             node->cursor_x = -1;
@@ -1036,7 +1243,10 @@ int Menu_StepNameEntry(MenuWidgetNode *parent, unsigned int flags)
             blank = 1;
             for (end = text; *end != 0xFF;)
                 blank &= *end++ == 0x0F;
-            if (end > text && !blank) {
+            if (s_staged_rename_buf != NULL) {
+                if (end == text || blank) text[0] = 0xFF;
+                Menu_FinishStagedRename(1);
+            } else if (end > text && !blank) {
                 Inv_SetActiveList(9, 0);
                 if (!g_MenuRenameTargetRecord)
                     Menu_CopyPromptCodes((unsigned char *)Save_GetActiveMetadataBuffer());
@@ -1072,6 +1282,11 @@ int Menu_StepNameEntryAlt(MenuWidgetNode *parent, unsigned int input) {
     (void)parent;
     node = MenuWidget_GetCurrentNode();
 
+    if (s_staged_rename_buf != NULL && (input & (0x10u | 0x40u))) {
+        Menu_FinishStagedRename(0);
+        return 1;
+    }
+
     if (input & MENU_INPUT_CONFIRM) {
         int mode = node->selected_base;
         switch (mode) {
@@ -1099,7 +1314,10 @@ int Menu_StepNameEntryAlt(MenuWidgetNode *parent, unsigned int input) {
                 blank &= (*end++ == 0x0F);
             }
 
-            if (end > text && !blank) {
+            if (s_staged_rename_buf != NULL) {
+                if (end == text || blank) text[0] = 0xFF;
+                Menu_FinishStagedRename(1);
+            } else if (end > text && !blank) {
                 Inv_SetActiveList(9, 0);
                 if (g_MenuRenameTargetRecord == 0) {
                     Menu_CopyPromptCodes((unsigned char *)Save_GetActiveMetadataBuffer());
@@ -1211,7 +1429,10 @@ name_input_back:
                 blank &= (*end++ == 0x0F);
             }
 
-            if (end > text && !blank) {
+            if (s_staged_rename_buf != NULL) {
+                if (end == text || blank) text[0] = 0xFF;
+                Menu_FinishStagedRename(1);
+            } else if (end > text && !blank) {
                 Inv_SetActiveList(9, 0);
                 if (g_MenuRenameTargetRecord == 0) {
                     Menu_CopyPromptCodes((unsigned char *)Save_GetActiveMetadataBuffer());

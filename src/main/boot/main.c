@@ -3,9 +3,12 @@
 #include "pe1/dialogue_alpha.h"
 #include "pe1/planar_shadow.h"
 #endif
+#ifdef PE_MODS
+#include "../../../mods/host/pe_mod_host.h"
+#include "../../../mods/host/pe_preview_graphics.h"
+#endif
 #if defined(PE_PS5_GPU_NATIVE) && defined(PE_MODS)
 #include "../../../mods/host/pe_mod_menu.h"
-#include "../../../mods/host/pe_mod_host.h"
 static int host_open_assists;
 #endif
 #include "common.h"
@@ -18,6 +21,103 @@ static int host_open_assists;
 #include <stdlib.h>
 #include <string.h>
 #include <SDL3/SDL.h>
+#ifdef __ANDROID__
+#include <unistd.h>
+#include <jni.h>
+#endif
+#ifdef __ANDROID__
+/* Android touch is a normal SDL gamepad: bindings and field analog thresholds
+ * are shared with hardware controllers. Java only publishes atomic input. */
+static SDL_AtomicInt android_touch_buttons, android_touch_x, android_touch_y;
+static SDL_AtomicInt android_touch_triggers, android_touch_ready, android_physical_pads;
+static SDL_Joystick *android_touch_joystick;
+static SDL_JoystickID android_touch_id;
+
+JNIEXPORT void JNICALL Java_com_khasinski_parasiteeve_GameActivity_nativeTouchState(
+        JNIEnv *env, jclass type, jint buttons, jint x, jint y, jint triggers) {
+    (void)env; (void)type;
+    SDL_SetAtomicInt(&android_touch_buttons, buttons & 0x7FFF);
+    SDL_SetAtomicInt(&android_touch_x, SDL_clamp(x, -32768, 32767));
+    SDL_SetAtomicInt(&android_touch_y, SDL_clamp(y, -32768, 32767));
+    SDL_SetAtomicInt(&android_touch_triggers, triggers & 3);
+}
+JNIEXPORT jint JNICALL Java_com_khasinski_parasiteeve_GameActivity_nativeTouchStatus(
+        JNIEnv *env, jclass type) {
+    (void)env; (void)type;
+    return !SDL_GetAtomicInt(&android_touch_ready) ? 0 : SDL_GetAtomicInt(&android_physical_pads) ? 2 : 1;
+}
+static void SDLCALL Host_AndroidTouchUpdate(void *unused) {
+    (void)unused;
+    if (!android_touch_joystick) return;
+    const int active = !SDL_GetAtomicInt(&android_physical_pads);
+    const unsigned buttons = active ? (unsigned)SDL_GetAtomicInt(&android_touch_buttons) : 0;
+    for (unsigned i = 0; i < 15; ++i)
+        SDL_SetJoystickVirtualButton(android_touch_joystick, (int)i, (buttons & (1u << i)) != 0);
+    SDL_SetJoystickVirtualAxis(android_touch_joystick, 0, active ? SDL_GetAtomicInt(&android_touch_x) : 0);
+    SDL_SetJoystickVirtualAxis(android_touch_joystick, 1, active ? SDL_GetAtomicInt(&android_touch_y) : 0);
+    const unsigned triggers = active ? (unsigned)SDL_GetAtomicInt(&android_touch_triggers) : 0;
+    SDL_SetJoystickVirtualAxis(android_touch_joystick, 4, (triggers & 1) ? 32767 : -32768);
+    SDL_SetJoystickVirtualAxis(android_touch_joystick, 5, (triggers & 2) ? 32767 : -32768);
+}
+static void Host_AndroidTouchCensus(void) {
+    int count = 0, physical = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count; ++i) physical += ids[i] != android_touch_id;
+    SDL_free(ids);
+    SDL_SetAtomicInt(&android_physical_pads, physical);
+}
+static bool SDLCALL Host_AndroidTouchWatch(void *unused, SDL_Event *event) {
+    (void)unused;
+    if ((event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED) &&
+            event->gdevice.which != android_touch_id) {
+        Host_AndroidTouchCensus();
+        SDL_SetAtomicInt(&android_touch_buttons, 0);
+        SDL_SetAtomicInt(&android_touch_x, 0); SDL_SetAtomicInt(&android_touch_y, 0);
+        SDL_SetAtomicInt(&android_touch_triggers, 0);
+    }
+    return true;
+}
+static void SDLCALL Host_AndroidTouchCleanup(void *unused) {
+    (void)unused;
+    SDL_SetAtomicInt(&android_touch_ready, 0);
+    android_touch_joystick = NULL;
+}
+static bool Host_AndroidTouchInit(void) {
+    if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) return false;
+    SDL_VirtualJoystickDesc description;
+    SDL_INIT_INTERFACE(&description);
+    description.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+    description.vendor_id = 0xFFFF; description.product_id = 0x5045;
+    description.naxes = 6; description.nbuttons = 15;
+    description.button_mask = 0x7FFF; description.axis_mask = 0x3F;
+    description.name = "Parasite Eve Touch";
+    description.Update = Host_AndroidTouchUpdate;
+    description.Cleanup = Host_AndroidTouchCleanup;
+    android_touch_id = SDL_AttachVirtualJoystick(&description);
+    if (!android_touch_id) return false;
+    android_touch_joystick = SDL_OpenJoystick(android_touch_id);
+    if (!android_touch_joystick) { SDL_DetachVirtualJoystick(android_touch_id); return false; }
+    Host_AndroidTouchUpdate(NULL); /* Triggers start at their released extrema. */
+    Host_AndroidTouchCensus();
+    SDL_AddEventWatch(Host_AndroidTouchWatch, NULL);
+    SDL_SetAtomicInt(&android_touch_ready, 1);
+    return true;
+}
+#endif
+#ifdef __APPLE__
+#include <mach-o/dyld.h>   /* _NSGetExecutablePath: the setup wizard's relaunch */
+#endif
+#ifdef _WIN32
+#include <direct.h>
+#elif !defined(PE_PS5)
+#include <unistd.h>
+#endif
+#if defined(PE_MODS) && !defined(PE_PS5_GPU_NATIVE)
+void pe_mod_panel_set_open_binding(int key, int button);
+int pe_mod_panel_open(void);
+#endif
+static int host_setup_pending, host_setup_mode, host_open_mods, host_relaunch_setup;
+static char host_executable[4096];
 #if PE_NATIVE_STATE_CPU_COMPONENTS
 static void Host_StateUiRegister(void);
 static bool Host_StateChord(const SDL_Event *event);
@@ -28,6 +128,10 @@ static bool Host_StateChord(const SDL_Event *event);
 #include <psyz/system.h>
 #include <psyz/video.h>
 #include "pe1/boot.h"
+#include "pe1/card_import.h"
+#include "pe1/card_history.h"
+#include "pe1/card_transfer.h"
+#include "pe1/battle_runtime.h"
 #include "pe1/boot_disc_check.h"
 #include "pe1/boot_display.h"
 #include "pe1/boot_services.h"
@@ -40,7 +144,9 @@ static bool Host_StateChord(const SDL_Event *event);
 #include "pe1/game_timers.h"
 #include "pe1/geom_state.h"
 #include "pe1/pad_state.h"
+#include "pe1/mouse_input.h"
 #include "pe1/psyq_gpu.h"
+#include "pe1/memcard.h"
 #include "pe1/save.h"
 #include "pe1/save_tail_state.h"
 #include "pe1/scene_dispatch.h"
@@ -70,6 +176,7 @@ static struct {
     int widescreen;
     int dynamic_lighting;
     int effect_geometry_correction;
+    int vsync; /* HOST_VSYNC_*: 0 Auto keeps psyz's refresh-rate detection */
 #ifdef PE_PS5_GPU_NATIVE
     int fsr1,fsr1_sharpness,model_fill_lighting,movie_blur,movie_presentation,battle_debris_3d,gameplay_fill,movie_cleanup,sprite_filtering;
     int show_fps;
@@ -89,8 +196,8 @@ static struct {
     int speed_toggle;
     unsigned analog_run_threshold;
     /* 16 pad buttons, then speed hold and screenshot capture (unbound by default) */
-    int keys[18];
-    int buttons[18];
+    int keys[21];
+    int buttons[21];
     int screenshot_auto_upload;
     char screenshot_upload_url[4096];
     char discs[2][4096];
@@ -161,9 +268,13 @@ static int Host_SaveOptions(void);
 static void Host_NativeApplicationShutdown(void);
 #endif
 
-#define HOST_BINDING_COUNT 18
+#define HOST_BINDING_COUNT 21
 #define HOST_SPEED_BINDING 16
 #define HOST_SCREENSHOT_BINDING 17
+#define HOST_SETTINGS_BINDING 18
+#define HOST_SETTINGS2_BINDING 19
+#define HOST_MODS_BINDING 20
+#define HOST_GAME_BINDING_COUNT 16
 #define HOST_ANALOG_RUN_ROW (HOST_BINDING_COUNT + 1)
 #define HOST_SPEED_MODE_ROW (HOST_BINDING_COUNT + 2)
 #define HOST_UNBOUND_KEY SDL_SCANCODE_UNKNOWN
@@ -174,11 +285,16 @@ static const char *const host_button_names[HOST_BINDING_COUNT] = {
     "Triangle", "Circle", "Cross", "Square",
     "Select", "L3", "R3", "Start",
     "Up", "Right", "Down", "Left",
-    "Speed", "Screenshot"
+    "Speed", "Screenshot", "Settings", "Settings2", "Mods"
 };
+static const char *Host_BindingLabel(unsigned index) {
+    return index == HOST_SETTINGS_BINDING ? "Settings menu"
+         : index == HOST_SETTINGS2_BINDING ? "Settings menu, held with"
+         : index == HOST_MODS_BINDING ? "Mods menu" : host_button_names[index];
+}
 
 static int Host_IsOptionalBinding(unsigned index) {
-    return index == HOST_SPEED_BINDING || index == HOST_SCREENSHOT_BINDING;
+    return index >= HOST_GAME_BINDING_COUNT && index < HOST_BINDING_COUNT;
 }
 
 /* speed_factor while the speed binding is held; every start is 1x. */
@@ -218,9 +334,23 @@ typedef enum HostSettingsPage {
 
 typedef enum HostBindDevice {
     HOST_BIND_KEYBOARD = 0,
-    HOST_BIND_CONTROLLER = 1
+    HOST_BIND_CONTROLLER = 1,
+#ifdef __ANDROID__
+    HOST_BIND_DEFAULT = HOST_BIND_CONTROLLER
+#else
+    HOST_BIND_DEFAULT = HOST_BIND_KEYBOARD
+#endif
 } HostBindDevice;
 
+#ifndef PE_VERSION
+#define PE_VERSION "development"
+#endif
+#ifndef PE_BUILD_ID
+#define PE_BUILD_ID "development"
+#endif
+/* JSON and PNG/ZIP helpers are built in every configuration (CMake pe_download_deps). */
+#include <cJSON.h>
+#include <miniz.h>
 #if PE_DESKTOP_MOD_DOWNLOADS
 /* Versioned desktop background packs. Only a fully verified staging directory
  * can replace the active pointer; failed/cancelled downloads keep the old pack. */
@@ -249,14 +379,6 @@ typedef unsigned long long u_int64;
 /* WinSock's IPv4 member alias also collides with the PS1 kernel's TCB. */
 #undef s_addr
 #endif
-#include <cJSON.h>
-#include <miniz.h>
-#ifndef PE_VERSION
-#define PE_VERSION "development"
-#endif
-#ifndef PE_BUILD_ID
-#define PE_BUILD_ID "development"
-#endif
 static struct {
     SDL_Thread *thread;
     SDL_AtomicInt busy,done,progress,cancel;
@@ -282,13 +404,41 @@ static int HdPath(char *out,size_t n,const char *a,const char *b){int k=snprintf
 static int HdHex(const char *s){if(!s||strlen(s)!=64)return 0;for(unsigned i=0;i<64;++i)if(!strchr("0123456789abcdef",s[i]))return 0;return 1;}
 static int HdName(const char *s){
     if(!s)return 0;if(!strcmp(s,"manifest.json")||!strcmp(s,"title.webp")||!strcmp(s,"title.png"))return 1;
-    size_t n=strlen(s);if(n<20||n>25)return 0;for(unsigned i=0;i<16;++i)if(!strchr("0123456789abcdef",s[i]))return 0;
-    return !strcmp(s+16,".webp")||!strcmp(s+16,".png")||!strcmp(s+16,".ref.png")||!strcmp(s+16,"-wide.bin");
+    size_t n=strlen(s);if(n<20||n>26)return 0;for(unsigned i=0;i<16;++i)if(!strchr("0123456789abcdef",s[i]))return 0;
+    return !strcmp(s+16,".webp")||!strcmp(s+16,".png")||!strcmp(s+16,".ref.png")||!strcmp(s+16,"-wide.bin")||!strcmp(s+16,"-under.bin")||!strcmp(s+16,"-matte.bin");
 }
 static const char *HdString(const cJSON *j,const char *key){const cJSON *v=cJSON_GetObjectItemCaseSensitive(j,key);return cJSON_IsString(v)?v->valuestring:NULL;}
 static cJSON *HdJsonFile(const char *path,size_t limit){size_t n=0;char *data=SDL_LoadFile(path,&n);if(!data)return NULL;cJSON *j=n<=limit?cJSON_ParseWithLength(data,n):NULL;SDL_free(data);return j;}
+/* active.json belongs to this mods/upscale directory, including after relocation. */
+static int HdInstalledLeaf(const char *leaf,const char *version,const char *sha){
+    char prefix[96];
+    if(!leaf||!version||!*version||strlen(version)>=sizeof(host_hd.version)||!HdHex(sha))return 0;
+    for(const char *p=version;*p;++p)if(!strchr("0123456789.",*p))return 0;
+    int n=snprintf(prefix,sizeof(prefix),"v%s-%.16s-",version,sha);
+    if(n<0||(size_t)n>=sizeof(prefix)||strncmp(leaf,prefix,(size_t)n)||!leaf[n])return 0;
+    for(const char *p=leaf;*p;++p)if(!((*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||(*p>='0'&&*p<='9')||strchr("._-",*p)))return 0;
+    return 1;
+}
+static int HdResolvePointer(char *out,size_t size,const char *stored,const char *version,const char *sha){
+    char normalized[4096],root[4096],manifest_path[4096];
+    if(!stored||strlen(stored)>=sizeof(normalized))return 0;
+    SDL_strlcpy(normalized,stored,sizeof(normalized));SDL_strlcpy(root,host_hd.root,sizeof(root));
+    for(char *p=normalized;*p;++p)if(*p=='\\')*p='/';
+    for(char *p=root;*p;++p)if(*p=='\\')*p='/';
+    char *slash=strrchr(normalized,'/');const char *leaf=slash?slash+1:normalized;
+    if(slash){
+        *slash=0;size_t n=strlen(normalized);
+        int absolute=normalized[0]=='/'||(n>2&&normalized[1]==':'&&normalized[2]=='/');
+        if(strcmp(normalized,root)&&!(absolute&&n>=13&&!strcmp(normalized+n-13,"/mods/upscale")))return 0;
+    }
+    if(!HdInstalledLeaf(leaf,version,sha)||!HdPath(out,size,host_hd.root,leaf)||!HdPath(manifest_path,sizeof(manifest_path),out,"manifest.json"))return 0;
+    cJSON *manifest=HdJsonFile(manifest_path,8*1024*1024);const char *installed=HdString(manifest,"version");
+    int ok=installed&&!strcmp(installed,version);cJSON_Delete(manifest);return ok;
+}
 static int HdSavePointer(const char *directory,const char *version,const char *sha){
-    cJSON *j=cJSON_CreateObject();if(!j)return 0;cJSON_AddStringToObject(j,"directory",directory);cJSON_AddStringToObject(j,"version",version);cJSON_AddStringToObject(j,"sha256",sha);char *text=cJSON_PrintUnformatted(j);cJSON_Delete(j);if(!text)return 0;
+    size_t root_length=strlen(host_hd.root);
+    if(strncmp(directory,host_hd.root,root_length)||directory[root_length]!='/'||!HdInstalledLeaf(directory+root_length+1,version,sha))return 0;
+    cJSON *j=cJSON_CreateObject();if(!j)return 0;cJSON_AddStringToObject(j,"directory",directory+root_length+1);cJSON_AddStringToObject(j,"version",version);cJSON_AddStringToObject(j,"sha256",sha);char *text=cJSON_PrintUnformatted(j);cJSON_Delete(j);if(!text)return 0;
     char path[4096]={0},tmp[4096]={0},name[96];
     snprintf(name,sizeof(name),"active.new-%016llx-%08x.json",(unsigned long long)SDL_GetPerformanceCounter(),(unsigned)SDL_rand(0x7fffffff));
     int ok=HdPath(path,sizeof(path),host_hd.root,"active.json")&&HdPath(tmp,sizeof(tmp),host_hd.root,name)&&SDL_SaveFile(tmp,text,strlen(text))&&SDL_RenamePath(tmp,path);
@@ -340,11 +490,13 @@ static int HdProgress(void *opaque,curl_off_t total,curl_off_t now,curl_off_t up
 static int HdRequest(const char *url,HdTransfer *transfer,const char *download_id){
     CURL *curl=curl_easy_init();if(!curl)return 0;char ua[160],version[100],platform[100],id[128],build[100];snprintf(ua,sizeof(ua),"ParasiteEve/%s (%s; WebP; build %s)",PE_VERSION,SDL_GetPlatform(),PE_BUILD_ID);snprintf(version,sizeof(version),"X-PE-Version: %s",PE_VERSION);snprintf(platform,sizeof(platform),"X-PE-Platform: %s",SDL_GetPlatform());snprintf(id,sizeof(id),"X-PE-Download-ID: %s",download_id);
     snprintf(build,sizeof(build),"X-PE-Build: %s",PE_BUILD_ID);
-    struct curl_slist *headers=NULL;headers=curl_slist_append(headers,version);headers=curl_slist_append(headers,platform);headers=curl_slist_append(headers,id);headers=curl_slist_append(headers,build);
+    struct curl_slist *headers=NULL;headers=curl_slist_append(headers,version);headers=curl_slist_append(headers,platform);headers=curl_slist_append(headers,id);headers=curl_slist_append(headers,build);headers=curl_slist_append(headers,"X-PE-HD-Features: underlay-v1,static-matte-v1,selective-matte-v1,widescreen-layers-v2");
     curl_easy_setopt(curl,CURLOPT_URL,url);curl_easy_setopt(curl,CURLOPT_USERAGENT,ua);curl_easy_setopt(curl,CURLOPT_HTTPHEADER,headers);curl_easy_setopt(curl,CURLOPT_PROTOCOLS_STR,"https,http");
     curl_easy_setopt(curl,CURLOPT_SSL_VERIFYPEER,1L);curl_easy_setopt(curl,CURLOPT_SSL_VERIFYHOST,2L);curl_easy_setopt(curl,CURLOPT_CONNECTTIMEOUT,10L);curl_easy_setopt(curl,CURLOPT_TIMEOUT,7200L);curl_easy_setopt(curl,CURLOPT_LOW_SPEED_LIMIT,1024L);curl_easy_setopt(curl,CURLOPT_LOW_SPEED_TIME,60L);curl_easy_setopt(curl,CURLOPT_NOSIGNAL,1L);
     curl_easy_setopt(curl,CURLOPT_WRITEFUNCTION,HdWrite);curl_easy_setopt(curl,CURLOPT_WRITEDATA,transfer);curl_easy_setopt(curl,CURLOPT_XFERINFOFUNCTION,HdProgress);curl_easy_setopt(curl,CURLOPT_XFERINFODATA,transfer);curl_easy_setopt(curl,CURLOPT_NOPROGRESS,0L);curl_easy_setopt(curl,CURLOPT_FAILONERROR,1L);
-    CURLcode result=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);curl_slist_free_all(headers);curl_easy_cleanup(curl);return result==CURLE_OK&&status==200;
+    CURLcode result=curl_easy_perform(curl);long status=0;curl_easy_getinfo(curl,CURLINFO_RESPONSE_CODE,&status);curl_slist_free_all(headers);curl_easy_cleanup(curl);
+    if(result!=CURLE_OK||status!=200)fprintf(stderr,"Background request failed: %s (curl %d, HTTP %ld)\n",curl_easy_strerror(result),(int)result,status);
+    return result==CURLE_OK&&status==200;
 }
 static int HdWorker(void *unused){
     (void)unused;char archive[4096]={0},staging[4096]={0},final[4096],actual[65],url[512],id[80];cJSON *catalog=NULL;host_hd.success=0;host_hd.result_activate=0;
@@ -352,11 +504,21 @@ static int HdWorker(void *unused){
     if(host_hd.verify_only){host_hd.success=HdVerify(host_hd.active);SDL_strlcpy(host_hd.result_message,host_hd.success?"Installed pack verified.":"Verification failed. Download a fresh copy.",sizeof(host_hd.result_message));goto end;}
     const char *base=SDL_getenv("PE_HD_SERVER");if(!base||!*base)base="https://pe.polanka.ovh";
     unsigned local_port=0;char trailing;int local=sscanf(base,"http://127.0.0.1:%u%c",&local_port,&trailing)==1&&local_port>0&&local_port<=65535;
+#if defined(__ANDROID__) && !defined(NDEBUG)
+    if(!local)local=sscanf(base,"https://127.0.0.1:%u%c",&local_port,&trailing)==1&&local_port>0&&local_port<=65535;
+#endif
     if(strcmp(base,"https://pe.polanka.ovh")&&!local){SDL_strlcpy(host_hd.result_message,"Invalid mod server override.",sizeof(host_hd.result_message));goto end;}
     snprintf(id,sizeof(id),"pe-%016llx-%08x",(unsigned long long)SDL_GetPerformanceCounter(),(unsigned)SDL_rand(0x7fffffff));
     snprintf(url,sizeof(url),"%s/api/mods/upscale/latest",base);HdTransfer transfer={0};
     if(!HdRequest(url,&transfer,id)||!(catalog=cJSON_ParseWithLength(transfer.data,transfer.used))){SDL_strlcpy(host_hd.result_message,"Could not fetch the mod catalog. Previous pack kept.",sizeof(host_hd.result_message));goto end;}
     const char *format=HdString(catalog,"format");if(!format||strcmp(format,"webp-reference-png")){SDL_strlcpy(host_hd.result_message,"This pack needs a newer game build.",sizeof(host_hd.result_message));goto end;}
+    const cJSON *features=cJSON_GetObjectItemCaseSensitive(catalog,"required_features");
+    if(features&&!cJSON_IsArray(features)){SDL_strlcpy(host_hd.result_message,"Invalid background pack requirements. Previous pack kept.",sizeof(host_hd.result_message));goto end;}
+    const cJSON *feature=NULL;cJSON_ArrayForEach(feature,features){
+        if(!cJSON_IsString(feature)||(strcmp(feature->valuestring,"underlay-v1")&&strcmp(feature->valuestring,"static-matte-v1")&&strcmp(feature->valuestring,"selective-matte-v1")&&strcmp(feature->valuestring,"widescreen-layers-v2"))){
+            SDL_strlcpy(host_hd.result_message,"This pack needs a newer game build. Previous pack kept.",sizeof(host_hd.result_message));goto end;
+        }
+    }
     const char *version=HdString(catalog,"version"),*sha=HdString(catalog,"sha256"),*remote=HdString(catalog,"url");const cJSON *size=cJSON_GetObjectItemCaseSensitive(catalog,"size");
     if(!version||strlen(version)>20||!strchr(version,'.')||!HdHex(sha)||!remote||!cJSON_IsNumber(size)||size->valuedouble<1||size->valuedouble>2147483648.0)goto end;
     for(const char *p=version;*p;++p)if(!isdigit((unsigned char)*p)&&*p!='.')goto end;
@@ -405,7 +567,16 @@ static void Host_HdAction(int row){
 static void Host_HdInit(void){
     const char *slash=strrchr(host_options.user_file,'/');const char *back=strrchr(host_options.user_file,'\\');if(back&&(!slash||back>slash))slash=back;if(!slash)return;
     int n=snprintf(host_hd.root,sizeof(host_hd.root),"%.*s/mods/upscale",(int)(slash-host_options.user_file),host_options.user_file);if(n<0||(size_t)n>=sizeof(host_hd.root)||!SDL_CreateDirectory(host_hd.root))return;
-    char path[4096];if(HdPath(path,sizeof(path),host_hd.root,"active.json")){cJSON *j=HdJsonFile(path,16384);const char *directory=HdString(j,"directory"),*version=HdString(j,"version"),*sha=HdString(j,"sha256");if(directory&&version&&sha&&strlen(directory)<sizeof(host_hd.active)&&strlen(version)<sizeof(host_hd.version)&&HdHex(sha)&&!strncmp(directory,host_hd.root,strlen(host_hd.root))&&directory[strlen(host_hd.root)]=='/'){SDL_strlcpy(host_hd.active,directory,sizeof(host_hd.active));SDL_strlcpy(host_hd.version,version,sizeof(host_hd.version));SDL_strlcpy(host_hd.archive_sha,sha,sizeof(host_hd.archive_sha));host_hd.enabled=host_options.hd_backgrounds;}cJSON_Delete(j);}
+    char path[4096];
+    if(HdPath(path,sizeof(path),host_hd.root,"active.json")){
+        cJSON *j=HdJsonFile(path,16384);
+        const char *directory=HdString(j,"directory"),*version=HdString(j,"version"),*sha=HdString(j,"sha256");
+        if(HdResolvePointer(host_hd.active,sizeof(host_hd.active),directory,version,sha)){
+            SDL_strlcpy(host_hd.version,version,sizeof(host_hd.version));SDL_strlcpy(host_hd.archive_sha,sha,sizeof(host_hd.archive_sha));host_hd.enabled=host_options.hd_backgrounds;
+            if(strchr(directory,'/')||strchr(directory,'\\'))HdSavePointer(host_hd.active,version,sha);
+        }else host_hd.active[0]=0;
+        cJSON_Delete(j);
+    }
     const char *dev=SDL_getenv("PE_HD_BACKGROUNDS");if(dev&&*dev){host_hd.development=1;host_hd.enabled=1;SDL_strlcpy(host_hd.active,dev,sizeof(host_hd.active));}
     else if(*host_hd.active)SDL_setenv_unsafe("PE_HD_BACKGROUNDS",host_hd.active,1);
     Psyz_GpuSetSpriteAtlasesEnabled(host_hd.enabled);curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -601,6 +772,7 @@ static char host_registry_open_path[96];
 static int host_saved_rows[7],host_saved_scrolls[7];
 static const char *host_pending_mod_page;
 #endif
+static const char *Host_ExportCardText(void);    /* Settings > Discs > Export card */
 #include "settings_overlay.h"
 #ifdef PE_PS5_GPU_NATIVE
 static void Host_RegistryClose(void){s_overlayState.open=0;}
@@ -717,11 +889,12 @@ static int Host_ParseOptionValue(const char *section, const char *key, char *val
         }
         v = (int)parsed;
     }
-    /* -1 only marks an unbound controller optional binding (Speed or Screenshot). */
-    if (v < 0 && (strcmp(section, "controller") ||
-                  (strcmp(key, host_button_names[HOST_SPEED_BINDING]) &&
-                   strcmp(key, host_button_names[HOST_SCREENSHOT_BINDING])))) {
-        return 0;
+    /* -1 only marks an unbound controller optional binding (Speed onwards). */
+    if (v < 0) {
+        int optional = 0;
+        for (unsigned i = HOST_GAME_BINDING_COUNT; i < HOST_BINDING_COUNT; ++i)
+            if (!strcmp(key, host_button_names[i])) optional = 1;
+        if (strcmp(section, "controller") || !optional) return 0;
     }
 
     #ifdef PE_PS5_GPU_NATIVE
@@ -800,6 +973,9 @@ static int Host_ParseOptionValue(const char *section, const char *key, char *val
 #endif
         } else if (!strcmp(key, "frame_interpolation")) {
             if(v>1)return 0;host_options.frame_interpolation=v;
+        } else if (!strcmp(key, "vsync")) {
+            if (v > HOST_VSYNC_OFF) return 0;
+            host_options.vsync = v;
         } else if (!strcmp(key, "geometry_correction")) {
             if (v > 1) {
                 return 0;
@@ -981,6 +1157,7 @@ static int Host_SaveOptions(void) {
         "widescreen = %s\n"
         "dynamic_lighting = %s\n"
         "effect_geometry_correction = %s\n"
+        "vsync = %d\n"
 #ifdef PE_PS5_GPU_NATIVE
         "sprite_filtering = %s\nmovie_cleanup = %u\ngameplay_fill = %s\nfsr1 = %s\nfsr1_sharpness = %u\nmodel_fill_lighting = %u\nparticle_lighting = %s\ndialogue_text = %s\ntriangle_menu_font = %s\nmovie_blur = %s\nmovie_presentation = %u\nbattle_debris_3d = %u\nplayer_shadow = %u\n"
 #endif
@@ -1005,6 +1182,7 @@ static int Host_SaveOptions(void) {
         host_options.widescreen ? "true" : "false",
         host_options.dynamic_lighting ? "true" : "false",
         host_options.effect_geometry_correction ? "true" : "false",
+        host_options.vsync,
 #ifdef PE_PS5_GPU_NATIVE
         host_options.sprite_filtering?"true":"false",(unsigned)host_options.movie_cleanup,host_options.gameplay_fill ? "true" : "false",host_options.fsr1 ? "true" : "false",(unsigned)host_options.fsr1_sharpness,(unsigned)host_options.model_fill_lighting,host_options.particle_lighting?"true":"false",host_options.dialogue_text?"true":"false",host_options.triangle_menu_font?"true":"false",host_options.movie_presentation==1?"true":"false",(unsigned)host_options.movie_presentation,(unsigned)host_options.battle_debris_3d,(unsigned)host_options.player_shadow,
 #endif
@@ -1068,45 +1246,73 @@ static void Host_CardDiagnostic(const char *operation, const char *path) {
     (void)operation; (void)path;
 #endif
 }
+/* Format the mapped memory-cards root directory (".../memory-cards", without a
+ * trailing separator) from host_options.user_file, applying Windows' extended-length
+ * prefix when needed. Single source of truth for Host_CardPath, Host_InstallCardPaths,
+ * and Host_ImportStore (no magic suffix stripping). */
+static int Host_FormatCardRoot(char *dst, int capacity) {
+    const char *slash = strrchr(host_options.user_file, '/');
+    const char *backslash = strrchr(host_options.user_file, '\\');
+    if (backslash && (!slash || backslash > slash)) slash = backslash;
+    if (!slash) {
+        Host_CardDiagnostic("preferences-no-parent", host_options.user_file);
+        return 0;
+    }
+    if (capacity <= 0) {
+        Host_CardDiagnostic("invalid-capacity", "memory-cards");
+        return 0;
+    }
+    int n = snprintf(
+        dst,
+        (size_t)capacity,
+        "%.*s/memory-cards",
+        (int)(slash - host_options.user_file),
+        host_options.user_file
+    );
+    if (n < 0 || n >= capacity) {
+        Host_CardDiagnostic("directory-format-truncated", "memory-cards");
+        dst[0] = '\0';
+        return 0;
+    }
+#ifdef _WIN32
+    /* Leave short portable paths unchanged; apply \\?\ when card paths may exceed 200 chars. */
+    if (n + 5 >= 200 && dst[1] == ':' && (dst[2] == '/' || dst[2] == '\\')) {
+        if (n + 4 >= capacity) { dst[0] = '\0'; return 0; }
+        memmove(dst + 4, dst, n + 1); memcpy(dst, "\\\\?\\", 4); n += 4;
+    } else if (n + 5 >= 200 && dst[0] == '\\' && dst[1] == '\\' && strncmp(dst, "\\\\?\\", 4)) {
+        if (n + 6 >= capacity) { dst[0] = '\0'; return 0; }
+        memmove(dst + 8, dst + 2, n - 1); memcpy(dst, "\\\\?\\UNC\\", 8); n += 6;
+    }
+    if (!strncmp(dst, "\\\\?\\", 4)) {
+        for (char *p = dst; *p; ++p) if (*p == '/') *p = '\\';
+    }
+#endif
+    return 1;
+}
+
 static int Host_CardPath(char *dst, const char *src, int capacity) {
     if (strlen(src) < 5 || src[0] != 'b' || src[1] != 'u' || src[4] != ':' ||
         src[2] < '0' || src[2] > '1' || src[3] < '0' || src[3] > '3') {
         Host_CardDiagnostic("invalid-device", src);
         return -1;
     }
-    const char *slash = strrchr(host_options.user_file, '/');
-    const char *backslash = strrchr(host_options.user_file, '\\');
-    if (backslash && (!slash || backslash > slash)) slash = backslash;
-    if (!slash) {
-        Host_CardDiagnostic("preferences-no-parent", host_options.user_file);
-        return -1;
+    if (!Host_FormatCardRoot(dst, capacity)) {
+        return !strrchr(host_options.user_file, '/') && !strrchr(host_options.user_file, '\\') ? -1 : 0;
     }
-    if (capacity <= 0) {
-        Host_CardDiagnostic("invalid-capacity", src);
+    char separator = '/';
+#ifdef _WIN32
+    if (!strncmp(dst, "\\\\?\\", 4)) separator = '\\';
+#endif
+    size_t root_len = strlen(dst);
+    int added_card = snprintf(dst + root_len, (size_t)capacity - root_len, "%c%.4s", separator, src);
+    if (added_card < 0 || (size_t)added_card >= (size_t)capacity - root_len) {
+        Host_CardDiagnostic("directory-format-truncated", src);
+        dst[0] = '\0';
         return 0;
     }
-
-    int n = snprintf(
-        dst,
-        (size_t)capacity,
-        "%.*s/memory-cards/%.4s",
-        (int)(slash - host_options.user_file),
-        host_options.user_file,
-        src
-    );
-    if (n < 0 || n >= capacity) { Host_CardDiagnostic("directory-format-truncated", src); dst[0] = '\0'; return 0; }
+    int n = (int)(root_len + (size_t)added_card);
 #ifdef _WIN32
-    /* SDL's Win32 calls also need the extended prefix for long paths. Leave
-     * short portable paths unchanged, including their usual slash spelling. */
-    if (n >= 200 && dst[1] == ':' && (dst[2] == '/' || dst[2] == '\\')) {
-        if (n + 4 >= capacity) { dst[0] = '\0'; return 0; }
-        memmove(dst + 4, dst, n + 1); memcpy(dst, "\\\\?\\", 4); n += 4;
-    } else if (n >= 200 && dst[0] == '\\' && dst[1] == '\\' && strncmp(dst, "\\\\?\\", 4)) {
-        if (n + 6 >= capacity) { dst[0] = '\0'; return 0; }
-        memmove(dst + 8, dst + 2, n - 1); memcpy(dst, "\\\\?\\UNC\\", 8); n += 6;
-    }
     if (!strncmp(dst, "\\\\?\\", 4)) {
-        for (char *p = dst; *p; ++p) if (*p == '/') *p = '\\';
         /* SDL's recursive mkdir treats a leading UNC separator as an empty
          * parent. Create ancestors individually, preserving the volume root. */
         char *parent = dst + 4;
@@ -1129,10 +1335,6 @@ static int Host_CardPath(char *dst, const char *src, int capacity) {
     if (*name == '*') {
         name = "";
     }
-    char separator = '/';
-#ifdef _WIN32
-    if (!strncmp(dst, "\\\\?\\", 4)) separator = '\\';
-#endif
     int added = snprintf(dst + n, (size_t)(capacity - n), "%c%s", separator, name);
     if (added < 0 || added >= capacity - n) {
         Host_CardDiagnostic("filename-format-truncated", src);
@@ -1153,6 +1355,7 @@ typedef struct HostCardImport {
     unsigned count, kept, rejected;
     char *created[128];
     const char *listed;     /* the marker's list, "\n"-delimited; NULL when none */
+    const char *entry_prefix; /* "" for legacy roots, "b/" for 0.17 stray memory-cards/b */
     SDL_Time before;        /* an empty 0.7 marker's write time, else 0 */
     char *added;            /* entries considered by this pass, "\n"-delimited */
     size_t added_length;
@@ -1186,7 +1389,7 @@ static SDL_EnumerationResult SDLCALL Host_ImportCard(void *userdata, const char 
     HostCardImport *import = userdata;
     char source[8192], target[4096], device[64], temporary[4160], entry[64];
     snprintf(source, sizeof(source), "%s%s", dirname, name);
-    if (strlen(name) != 20 || strncmp(name, "BASLUS-00662", 11)) {
+    if (strlen(name) != 20 || (strncmp(name, "BASLUS-00662", 12) && strncmp(name, "BISLPS-01230", 12))) {
         if (Host_IsCardImage(name)) {
             ++import->rejected;
             fprintf(stderr, "Memory cards: %s is a memory card image, not a PsyZ save; "
@@ -1203,7 +1406,8 @@ static SDL_EnumerationResult SDLCALL Host_ImportCard(void *userdata, const char 
     /* Port is encoded by the legacy directory supplied to EnumerateDirectory. */
     size_t length = strlen(dirname);
     unsigned port = length >= 4 && dirname[length - 3] == '1';
-    snprintf(entry, sizeof(entry), "\nbu%u0/%s\n", port, name);
+    snprintf(entry, sizeof(entry), "\n%sbu%u0/%s\n",
+             import->entry_prefix ? import->entry_prefix : "", port, name);
     if (Host_CardImportListed(import, entry)) return SDL_ENUM_CONTINUE;
     if (!Host_CardImportRecord(import, entry)) { import->ok = 0; return SDL_ENUM_CONTINUE; }
     SDL_Time arrived = info.create_time > info.modify_time ? info.create_time : info.modify_time;
@@ -1244,9 +1448,18 @@ static SDL_EnumerationResult SDLCALL Host_ImportCard(void *userdata, const char 
 }
 
 static int Host_InstallCardPaths(const char *base) {
-    char marker[4096], card[4096];
-    if (Host_CardPath(card, "bu00:*", sizeof(card)) || !*card) { Host_CardDiagnostic("install-card-callback", "bu00:*"); return 0; }
-    snprintf(marker, sizeof(marker), "%.*s.legacy-imported", (int)strlen(card) - 5, card);
+    char marker[4096], card[4096], root_dir[4096], stray_b[4096];
+    if (!Host_FormatCardRoot(root_dir, sizeof(root_dir)) ||
+        Host_CardPath(card, "bu00:*", sizeof(card)) || !*card) {
+        Host_CardDiagnostic("install-card-callback", "bu00:*");
+        return 0;
+    }
+    char sep = '/';
+#ifdef _WIN32
+    if (!strncmp(root_dir, "\\\\?\\", 4)) sep = '\\';
+#endif
+    snprintf(marker, sizeof(marker), "%s%c.legacy-imported", root_dir, sep);
+    snprintf(stray_b, sizeof(stray_b), "%s%cb%c", root_dir, sep, sep);
     HostCardImport import = {.ok = 1};
     SDL_PathInfo info;
     size_t bytes = 0;
@@ -1272,8 +1485,11 @@ static int Host_InstallCardPaths(const char *base) {
 #else
     char *cwd = SDL_GetCurrentDirectory();
 #endif
-    const char *roots[] = {cwd, base};
-    for (unsigned root = 0; root < 2; ++root) if (roots[root]) {
+    /* Also recover saves stranded in memory-cards/b/bu00..bu10 by desktop 0.17 / 0.17.1
+     * imports (issue #350), once and without overwriting existing saves. */
+    const char *roots[] = {cwd, base, stray_b};
+    for (unsigned root = 0; root < sizeof(roots) / sizeof(roots[0]); ++root) if (roots[root]) {
+        import.entry_prefix = (roots[root] == stray_b) ? "b/" : "";
         for (unsigned port = 0; port < 2; ++port) {
             char source[8192];
             snprintf(source, sizeof(source), "%sbu%u0", roots[root], port);
@@ -1317,7 +1533,7 @@ static int Host_InstallCardPaths(const char *base) {
     if (import.count || import.kept)
         fprintf(stderr, "Memory cards: imported %u old save(s); kept %u current save(s) over older copies.\n",
                 import.count, import.kept);
-    fprintf(stderr, "Memory cards: %.*s (bu00 is card 1, bu10 card 2)\n", (int)strlen(card) - 6, card);
+    fprintf(stderr, "Memory cards: %s (bu00 is card 1, bu10 card 2)\n", root_dir);
     Psyz_AdjustPathCB(Host_CardPath);
     return 1;
 }
@@ -1330,6 +1546,7 @@ static void Host_InitOptions(int enabled) {
     host_options.model_filtering = 0;
     host_options.dynamic_lighting = 0;
     host_options.effect_geometry_correction = 0;
+    host_options.vsync = HOST_VSYNC_AUTO;
 #ifdef PE_PS5_GPU_NATIVE
     host_options.frame_interpolation = 1; /* Owner requested display-only 60 Hz; saved explicit choice loads afterward. */
     host_options.widescreen = 1; /* Genuine wide default only when no saved choice. */
@@ -1370,6 +1587,18 @@ static void Host_InitOptions(int enabled) {
     host_options.buttons[HOST_SPEED_BINDING] = HOST_UNBOUND_BUTTON;
     host_options.keys[HOST_SCREENSHOT_BINDING] = HOST_UNBOUND_KEY;
     host_options.buttons[HOST_SCREENSHOT_BINDING] = HOST_UNBOUND_BUTTON;
+    /* Settings, its held second button and Mods start unbound, like Speed and Screenshot: players
+     * pick pad combos in Escape > Controls. Esc and F1 stay on the keyboard. */
+    for (unsigned i = HOST_SETTINGS_BINDING; i <= HOST_MODS_BINDING; ++i) {
+        host_options.keys[i] = HOST_UNBOUND_KEY;
+        host_options.buttons[i] = HOST_UNBOUND_BUTTON;
+    }
+#ifdef __ANDROID__
+    /* Reach Settings without touching the display when a controller is attached.
+     * Use the existing remappable chord; saved bindings still load afterward. */
+    host_options.buttons[HOST_SETTINGS_BINDING] = SDL_GAMEPAD_BUTTON_LEFT_STICK;
+    host_options.buttons[HOST_SETTINGS2_BINDING] = SDL_GAMEPAD_BUTTON_RIGHT_STICK;
+#endif
     #ifdef PE_PS5_GPU_NATIVE
     /* Fresh Modern baseline. Saved individual choices load afterward. */
     host_options.scale=8;host_options.antialiasing=1;host_options.dynamic_lighting=1;host_options.effect_geometry_correction=1;host_options.movie_cleanup=2;host_options.fsr1=1;host_options.fsr1_sharpness=0;host_options.model_fill_lighting=2;host_options.model_filtering=1;host_options.hd_backgrounds=1;host_options.hd_models=1;
@@ -1470,6 +1699,26 @@ static void Host_TraceAspectSelection(const char *phase, int force) {
 #endif
 }
 
+/* Auto is psyz's own choice (driver VSync on ~60 Hz displays, its frame
+ * limiter otherwise) and is never requested, so the default leaves the
+ * renderer exactly as it starts. Headless and offscreen runs select
+ * limitless pacing themselves; a saved preference never overrides that. */
+static void Host_ApplyVsync(SDL_Window *window) {
+#if defined(PE_PS5)
+    (void)window;
+#else
+    static const PsyzVsyncMode modes[] = {PSYZ_VSYNC_AUTO, PSYZ_VSYNC_ON, PSYZ_VSYNC_OFF};
+    static int applied = HOST_VSYNC_AUTO;
+    int wanted = ClampIndex(host_options.vsync, COUNT_OF(modes));
+    if (!window || wanted == applied || Psyz_VideoGetVsyncMode() == PSYZ_VSYNC_LIMITLESS) {
+        return;
+    }
+    if (Psyz_VideoSetVsyncMode(modes[wanted]) == 0) {
+        applied = wanted;
+    }
+#endif
+}
+
 static void Host_ApplyOptions(SDL_Window *window) {
 #ifdef PE_PS5_GPU_NATIVE
     Psyz_VideoSetShutdownCallback(Host_NativeApplicationShutdown);
@@ -1487,6 +1736,9 @@ static void Host_ApplyOptions(SDL_Window *window) {
     host_options.fullscreen = 0;
 #endif
     g_FieldAnalogRunThreshold = host_options.analog_run_threshold;
+#if defined(PE_MODS) && !defined(PE_PS5_GPU_NATIVE)
+    pe_mod_panel_set_open_binding(host_options.keys[HOST_MODS_BINDING], host_options.buttons[HOST_MODS_BINDING]);
+#endif
 #if defined(PE_PS5) && !defined(PE_PS5_GPU_NATIVE)
     Psyz_VideoSetInternalResolution(1); /* GPU-only resolution stays native. */
 #else
@@ -1512,7 +1764,30 @@ static void Host_ApplyOptions(SDL_Window *window) {
         host_options.dynamic_lighting = Psyz_VideoGetDynamicLighting();
         host_options.effect_geometry_correction = Psyz_VideoGetEffectGeometryCorrection();
     }
+#ifdef PE_MODS
+    {
+        PePreviewGraphicsState pg;
+        memset(&pg, 0, sizeof pg);
+        pg.requested_scale = (uint32_t)(host_options.scale > 0 ? host_options.scale : 1);
+        pg.effective_scale = window ? (uint32_t)Psyz_VideoGetInternalResolution() : pg.requested_scale;
+        if (host_options.model_filtering) pg.model_flags |= PE_PREVIEW_GFX_FILTERING;
+        if (host_options.antialiasing) pg.model_flags |= PE_PREVIEW_GFX_ANTIALIASING;
+        if (host_options.geometry_correction) pg.model_flags |= PE_PREVIEW_GFX_GEOM_CORRECT;
+        if (host_options.dynamic_lighting) pg.model_flags |= PE_PREVIEW_GFX_DYNAMIC_LIGHT;
+#ifdef PE_PS5_GPU_NATIVE
+        if (host_options.hd_models) pg.model_flags |= PE_PREVIEW_GFX_HD_TEXTURES;
+#endif
+        if (host_options.scale <= 1 && !host_options.model_filtering &&
+            !host_options.antialiasing && !host_options.geometry_correction &&
+            !host_options.dynamic_lighting) {
+            pg.model_flags |= PE_PREVIEW_GFX_CLASSIC;
+        }
+        pg.supported_features = PE_PREVIEW_CAP_CPU_FALLBACK | PE_PREVIEW_CAP_CUTOUT_FILTER;
+        pe_preview_graphics_update(&pg);
+    }
+#endif
     Psyz_VideoSetWidescreen(host_options.widescreen != 0);
+    Host_ApplyVsync(window);
 #ifdef PE_PS5_GPU_NATIVE
     static int appliedBackgrounds=-1;
     if(appliedBackgrounds!=host_options.hd_backgrounds){Host_HdApply();appliedBackgrounds=host_options.hd_backgrounds;}
@@ -1588,7 +1863,7 @@ static int Host_ChooseDiscs(const char **paths) {
     return -1;
 #endif
     static const SDL_DialogFileFilter filters[] = {
-        {"Parasite Eve - select both Disc 1 and Disc 2 CUE images", "cue;bin"}
+        {"Parasite Eve - select both Disc 1 and Disc 2 CUE or CHD images", "cue;bin;chd"}
     };
     HostDiscDialog dialog = {0};
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -1630,7 +1905,7 @@ static void Host_NativeApplicationShutdown(void){
     Host_HdStop();
     if(g_BootDisplayPlaybackActive)BootDisplay_WaitForCdAndRestoreCallbacks();
 #ifdef PE_MODS
-    extern void pe_mods_shutdown_now(void);pe_mods_shutdown_now();
+    pe_mods_shutdown_now();
 #endif
     Psyz_AudioDestroy();CdRom_BindImage(NULL,NULL);
     g_CdImageVolumes[0]=g_CdImageVolumes[1]=NULL;g_CdImageRequest=NULL;
@@ -1643,13 +1918,50 @@ static void Host_NativeApplicationShutdown(void){
 #endif
 
 static int Host_SelectImage(unsigned identity, char *path, size_t size) {
+#ifdef __ANDROID__
+    /* A CUE needs access to its sibling BIN, not an isolated content:// URI.
+     * Reuse the app's private folder importer while the existing caller keeps
+     * the original game clock and audio paused. Return a normal local path. */
+    JNIEnv *env = SDL_GetAndroidJNIEnv();
+    jobject activity = SDL_GetAndroidActivity();
+    if (!env || !activity) return -1;
+    jclass type = (*env)->GetObjectClass(env, activity);
+    jmethodID request = type ? (*env)->GetMethodID(env, type, "requestDiscImage", "(I)V") : NULL;
+    jmethodID poll = request ? (*env)->GetMethodID(env, type, "pollDiscImage", "()[B") : NULL;
+    int result = -1;
+    if (!poll || (*env)->ExceptionCheck(env)) goto android_done;
+    (*env)->CallVoidMethod(env, activity, request, (jint)identity);
+    while (!(*env)->ExceptionCheck(env)) {
+        jbyteArray selected = (*env)->CallObjectMethod(env, activity, poll);
+        if ((*env)->ExceptionCheck(env)) break;
+        if (selected) {
+            jsize length = (*env)->GetArrayLength(env, selected);
+            if (length == 0) result = 0;
+            else if ((size_t)length < size) {
+                (*env)->GetByteArrayRegion(env, selected, 0, length, (jbyte *)path);
+                if (!(*env)->ExceptionCheck(env)) { path[length] = 0; result = 1; }
+            }
+            (*env)->DeleteLocalRef(env, selected);
+            break;
+        }
+        /* Keep an initialized Android window's pause/resume handshake alive;
+         * a diagnostic request can also precede SDL events initialization. */
+        if (SDL_WasInit(SDL_INIT_EVENTS)) SDL_PumpEvents();
+        SDL_Delay(10);
+    }
+android_done:
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    if (type) (*env)->DeleteLocalRef(env, type);
+    (*env)->DeleteLocalRef(env, activity);
+    return result;
+#else
 #ifdef PE_PS5
     (void)identity; (void)path; (void)size;
     fprintf(stderr, "Disc image missing; configure both disc paths before startup.\n");
     return -1;
 #endif
     static const SDL_DialogFileFilter filters[] = {
-        {"Parasite Eve USA CUE/BIN image", "cue;bin"}
+        {"Parasite Eve USA CUE/BIN or CHD image", "cue;bin;chd"}
     };
     HostDiscDialog dialog = {0};
     if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
@@ -1661,7 +1973,7 @@ static int Host_SelectImage(unsigned identity, char *path, size_t size) {
     }
 
     char title[100];
-    snprintf(title, sizeof(title), "Parasite Eve - select USA Disc %u", identity);
+    snprintf(title, sizeof(title), "Parasite Eve - select Disc %u", identity);
     SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, (void *)filters);
     SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 1);
     SDL_SetBooleanProperty(props, SDL_PROP_FILE_DIALOG_MANY_BOOLEAN, false);
@@ -1685,6 +1997,7 @@ static int Host_SelectImage(unsigned identity, char *path, size_t size) {
     SDL_free(dialog.paths[0]);
     SDL_free(dialog.paths[1]);
     return result;
+#endif
 }
 
 static int Host_InstallImage(unsigned identity, const char *path) {
@@ -1703,7 +2016,12 @@ static int Host_InstallImage(unsigned identity, const char *path) {
     }
 
     /* Inspection deliberately leaves the bound image and original tables alone. */
-    if (Asset_ValidatePeImage(image, &found) || found != identity) {
+    unsigned region = 0, other_region = 0, other_identity = 0;
+    PeDisc *other = g_CdImageVolumes[2 - identity];
+    if (Asset_ValidatePeImageRegion(image, &found, &region) || found != identity ||
+        /* Disc 1 and Disc 2 must come from the same release (USA or Japanese). */
+        (other && (Asset_ValidatePeImageRegion(other, &other_identity, &other_region) ||
+                   other_region != region))) {
         pe_disc_close(image);
         return 0;
     }
@@ -1739,7 +2057,7 @@ static int Host_AddImage(unsigned identity, int required) {
     snprintf(
         message,
         sizeof(message),
-        "Select the Parasite Eve (USA) Disc %u CUE or BIN image. The current image will remain mounted.",
+        "Select the Parasite Eve Disc %u CUE or BIN image (USA or Japanese, the same release as the other disc). The current image will remain mounted.",
         identity
     );
     if (required) {
@@ -1756,7 +2074,7 @@ static int Host_AddImage(unsigned identity, int required) {
             snprintf(
                 message,
                 sizeof(message),
-                "This is not a valid Parasite Eve (USA) Disc %u image. Please select Disc %u.",
+                "This is not a valid Parasite Eve Disc %u image, or it is from the other release (USA or Japanese) than the other disc. Please select Disc %u.",
                 identity,
                 identity
             );
@@ -1769,7 +2087,7 @@ static int Host_AddImage(unsigned identity, int required) {
         snprintf(
             message,
             sizeof(message),
-            "Parasite Eve (USA) Disc %u is needed to continue. Choose its image, or quit the game. Unsaved progress is lost if you quit.",
+            "Parasite Eve Disc %u is needed to continue. Choose its image, or quit the game. Unsaved progress is lost if you quit.",
             identity
         );
         SDL_MessageBoxButtonData buttons[] = {
@@ -1802,33 +2120,10 @@ static int Host_RequestImage(unsigned identity) {
     return Host_AddImage(identity, 1);
 }
 
-static void Host_OverlayRenderFallback(
-    SDL_Renderer *renderer,
-    SDL_Window *window,
-    HostOverlayState *state,
-    SDL_Texture **texture,
-    int *texW,
-    int *texH
-) {
-    int w = 0, h = 0;
-    OverlayLayout layout;
-    SDL_GetWindowSizeInPixels(window, &w, &h);
-    if (w <= 0) {
-        w = 640;
-    }
-    if (h <= 0) {
-        h = 600;
-    }
-    OverlayComputeStateLayout(state, w, h, &layout);
-    s_overlayLayout = layout;
-    if (OverlayFontReady() && OverlaySurfaceResize(&s_overlaySurface, layout.w, layout.h)) {
-        if (state->prompt) {
-            OverlayPaintPrompt(&s_overlaySurface, state, &layout);
-        } else if (state->screenshot) {
-            OverlayPaintScreenshot(&s_overlaySurface, state, &layout);
-        } else {
-            OverlayPaint(&s_overlaySurface, state, &layout);
-        }
+/* Presents s_overlaySurface centred at layout, uploading it first when it was just painted. */
+static void Host_PresentOverlaySurface(SDL_Renderer *renderer, SDL_Window *window, OverlayLayout layout,
+                                       int painted, SDL_Texture **texture, int *texW, int *texH) {
+    if (painted) {
         if (*texture == NULL || *texW != layout.w || *texH != layout.h) {
             if (*texture != NULL) {
                 SDL_DestroyTexture(*texture);
@@ -1861,7 +2156,44 @@ static void Host_OverlayRenderFallback(
     SDL_RenderPresent(renderer);
 #ifdef PE_PS5
     SDL_UpdateWindowSurface(window);
+#else
+    (void)window;
 #endif
+}
+
+static void Host_OverlayRenderFallback(
+    SDL_Renderer *renderer,
+    SDL_Window *window,
+    HostOverlayState *state,
+    SDL_Texture **texture,
+    int *texW,
+    int *texH
+) {
+    int w = 0, h = 0, painted = 0;
+    OverlayLayout layout;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    if (w <= 0) {
+        w = 640;
+    }
+    if (h <= 0) {
+        h = 600;
+    }
+    OverlayComputeStateLayout(state, w, h, &layout);
+    s_overlayLayout = layout;
+    if (OverlayFontReady() && OverlaySurfaceResize(&s_overlaySurface, layout.w, layout.h)) {
+#if HOST_CARD_IMPORT_UI
+        if (state->import) OverlayPaintImport(&s_overlaySurface, state, &layout); else
+#endif
+        if (state->prompt) {
+            OverlayPaintPrompt(&s_overlaySurface, state, &layout);
+        } else if (state->screenshot) {
+            OverlayPaintScreenshot(&s_overlaySurface, state, &layout);
+        } else {
+            OverlayPaint(&s_overlaySurface, state, &layout);
+        }
+        painted = 1;
+    }
+    Host_PresentOverlaySurface(renderer, window, layout, painted, texture, texW, texH);
 }
 
 static void Host_SwitchSettingsPage(HostOverlayState *state, int nextPage) {
@@ -1873,7 +2205,7 @@ static void Host_SwitchSettingsPage(HostOverlayState *state, int nextPage) {
         if(state->row>=Host_SettingsTotalRowCount(normalized))state->row=0;
         Host_EnsureControlsRowVisible(state);
 #else
-        state->page = normalized;state->row = 0;state->scroll = 0;state->bind_device=HOST_BIND_KEYBOARD;
+        state->page = normalized;state->row = 0;state->scroll = 0;state->bind_device=HOST_BIND_DEFAULT;
 #endif
         state->capturing_binding = 0;
         state->status = NULL;
@@ -1883,6 +2215,333 @@ static void Host_SwitchSettingsPage(HostOverlayState *state, int nextPage) {
 
 #ifdef PE_PS5_GPU_NATIVE
 static int Host_SettingsBack(HostOverlayState *state){if(Host_RegistryBack(state))return 1;if(state->page==OVERLAY_PAGE_AUDIO){Host_SwitchSettingsPage(state,OVERLAY_PAGE_GRAPHICS);return 1;}return 0;}
+#endif
+
+#if HOST_CARD_IMPORT_UI
+/* ---- Import saves (save import design, step 4): opening, the file picker, input ---- */
+int Menu_IsMemCardDialogOpen(void);
+int MemCard_IsOperationPending(void);
+int MemCard_IsPortTransferState(int port);
+extern const char *g_MemCardFilenameFormatPtr;
+
+static char host_import_drop[4096];     /* a file dropped while the overlay was closed */
+static struct { SDL_AtomicInt done; char *path; int open; } s_importPick;
+
+/* The game reads and writes the cards only from its own Save and Load screens; an import waits
+ * until neither is open and no transfer is under way. */
+static int Host_CardsBusy(void) {
+    return Menu_IsMemCardDialogOpen() || MemCard_IsOperationPending() ||
+           MemCard_IsPortTransferState(0) || MemCard_IsPortTransferState(1);
+}
+
+static void SDLCALL Host_ImportChosen(void *userdata, const char *const *files, int filter) {
+    (void)userdata; (void)filter;
+    if (files && files[0]) s_importPick.path = SDL_strdup(files[0]);
+    SDL_SetAtomicInt(&s_importPick.done, 1);
+}
+
+static void Host_ImportPick(SDL_Window *parent) {
+    static const SDL_DialogFileFilter filters[] = {
+        {"Memory cards and saves", "mcd;mcr;srm;gme;mcs;psx;mc;ps;bin;mem;vmc;sav"},
+        {"All files", "*"},
+    };
+    if (s_importPick.open) return;
+    s_importPick.open = 1;
+    s_import.picking = 1;
+    SDL_SetAtomicInt(&s_importPick.done, 0);
+    SDL_ShowOpenFileDialog(Host_ImportChosen, NULL, parent, filters, 2, NULL, false);
+}
+
+/* ---- Export card and the import folder (save import design, step 6) ---- */
+static struct { SDL_AtomicInt done; char *path; int open, card; char status[192]; } s_exportPick;
+static char host_import_inbox[CARD_INBOX_NAME];     /* the import folder file the panel is on */
+
+static const char *Host_ExportCardText(void) { return s_exportPick.card ? "Card 2" : "Card 1"; }
+
+static void SDLCALL Host_ExportChosen(void *userdata, const char *const *files, int filter) {
+    (void)userdata; (void)filter;
+    if (files && files[0]) s_exportPick.path = SDL_strdup(files[0]);
+    SDL_SetAtomicInt(&s_exportPick.done, 1);
+}
+
+static void Host_ExportPick(HostOverlayState *state, SDL_Window *parent) {
+    static const SDL_DialogFileFilter filters[] = {{"Memory card", "mcd"}};
+    char name[64];
+    if (s_exportPick.open) return;
+    if (Host_CardsBusy()) {
+        state->status = "The game is using the memory cards. Close its Save or Load screen, then export.";
+        state->dirty = 1;
+        return;
+    }
+    snprintf(name, sizeof(name), "Parasite_Eve_Card%d.mcd", s_exportPick.card + 1);
+    s_exportPick.open = 1;
+    SDL_SetAtomicInt(&s_exportPick.done, 0);
+    state->status = "Choose where to save the card in the window that opened.";
+    state->dirty = 1;
+    SDL_ShowSaveFileDialog(Host_ExportChosen, NULL, parent, filters, 1, name);
+}
+
+static int Host_ImportStore(CardStore *store, const CardProfile **profile);
+
+static void Host_ExportPoll(HostOverlayState *state) {
+    if (!s_exportPick.open || !SDL_GetAtomicInt(&s_exportPick.done)) return;
+    char *path = s_exportPick.path;
+    s_exportPick.path = NULL;
+    s_exportPick.open = 0;
+    state->status = NULL;
+    if (path) {
+        CardStore store;
+        const CardProfile *profile;
+        uint8_t *image = SDL_malloc(CARD_IMAGE_SIZE);
+        int count = image && Host_ImportStore(&store, &profile) ? CardTransfer_ExportImage(&store, s_exportPick.card, image) : -1;
+        const char *base = path;
+        for (const char *p = path; *p; ++p) if (*p == '/' || *p == '\\') base = p + 1;
+        if (count < 0)
+            snprintf(s_exportPick.status, sizeof(s_exportPick.status), "Card %d couldn't be read; nothing was written.", s_exportPick.card + 1);
+        else if (!SDL_SaveFile(path, image, CARD_IMAGE_SIZE))
+            snprintf(s_exportPick.status, sizeof(s_exportPick.status), "%s couldn't be written.", base);
+        else
+            snprintf(s_exportPick.status, sizeof(s_exportPick.status), "Card %d exported: %d save%s in %s. Each keeps its slot letter.",
+                     s_exportPick.card + 1, count, count == 1 ? "" : "s", base);
+        state->status = s_exportPick.status;
+        SDL_free(image);
+        SDL_free(path);
+    }
+    state->dirty = 1;
+}
+
+static void Host_Settings(SDL_Window *game);
+
+#if !defined(__ANDROID__)
+/* The import folder (memory-cards/import/): at the title screen, a file waiting there opens the
+ * import screen, one file at a time, each at most once a launch. The import moves it to
+ * import/imported/; Cancel leaves it for next time. Not on Android, whose app folders players
+ * can't reach. */
+static void Host_CardTitleScreen(void) {
+    static Uint64 next_check;
+    static char offered[CARD_INBOX_MAX][CARD_INBOX_NAME];
+    static int offered_count;
+    static char names[CARD_INBOX_MAX][CARD_INBOX_NAME];
+    CardStore store;
+    const CardProfile *profile;
+    Uint64 now = SDL_GetTicks();
+    if (now < next_check || s_overlayState.open || Host_CardsBusy()) return;
+    next_check = now + 2000;
+    if (!Host_ImportStore(&store, &profile)) return;
+    int count = CardTransfer_InboxList(&store, names, CARD_INBOX_MAX);
+    for (int i = 0; i < count; ++i) {
+        int seen = 0;
+        for (int j = 0; j < offered_count; ++j) seen |= !strcmp(offered[j], names[i]);
+        if (seen) continue;
+        if (offered_count < CARD_INBOX_MAX) SDL_strlcpy(offered[offered_count++], names[i], CARD_INBOX_NAME);
+        char dir[4224];
+        if (!CardTransfer_InboxDir(&store, dir, sizeof(dir))) return;
+        snprintf(host_import_drop, sizeof(host_import_drop), "%s%s", dir, names[i]);
+        Host_Settings(Psyz_GetWindow_SDL3());
+        return;
+    }
+}
+#endif
+
+static int Host_ImportStore(CardStore *store, const CardProfile **profile) {
+    char root[4096];
+    if (!Host_FormatCardRoot(root, sizeof(root))) return 0;
+    const char *format = g_MemCardFilenameFormatPtr;
+    *profile = format && strlen(format) > 18 && !strncmp(format + 6, g_CardProfileJapan.prefix, 12)
+                   ? &g_CardProfileJapan : &g_CardProfileUsa;
+    return CardStore_Init(store, root);
+}
+
+/* Opens the panel on a file, with the picker when path is NULL, or on Save history. return_to is
+ * the Discs row to go back to, or -1 to close the overlay. */
+static void Host_ImportBegin(HostOverlayState *state, const char *path, int return_to, int history, SDL_Window *parent) {
+    CardStore store;
+    const CardProfile *profile;
+    CardSession_Free(&s_import.session);
+    if (!Host_ImportStore(&store, &profile)) {
+        state->status = "The memory card folder couldn't be opened.";
+        state->dirty = 1;
+        return;
+    }
+    CardSession_Init(&s_import.session, &store, profile);
+    const char *inbox = NULL;
+    host_import_inbox[0] = '\0';
+    if (!history && CardTransfer_InInbox(&store, path, &inbox)) SDL_strlcpy(host_import_inbox, inbox, sizeof(host_import_inbox));
+    s_import.return_to = return_to;
+    s_import.busy = Host_CardsBusy();
+    state->import = 1;
+    state->scroll = 0;
+    state->status = NULL;
+    if (history) {
+        CardSession_OpenHistory(&s_import.session);
+        state->row = 0;
+        state->dirty = 1;
+        return;
+    }
+    if (path && *path) CardSession_Open(&s_import.session, path);
+    else Host_ImportPick(parent);
+    /* Drop and confirm: Enter imports straight away. */
+    state->row = ImportRowOfAction(s_import.session.phase == CARD_SESSION_CHOOSE ? IMPORT_ACT_IMPORT : IMPORT_ACT_ANOTHER);
+    state->dirty = 1;
+}
+
+static void Host_ImportEnd(HostOverlayState *state) {
+    if (s_import.picking) return;
+    CardSession_Free(&s_import.session);
+    state->import = 0;
+    state->scroll = 0;
+    state->status = NULL;
+    if (s_import.return_to >= 0) {
+        state->page = HOST_PAGE_IMAGES;
+        state->row = s_import.return_to;
+    } else {
+        state->open = 0;
+    }
+    state->dirty = 1;
+}
+
+/* Each pass of the overlay loop: the picker's answer, and whether the game holds the cards. */
+static void Host_ImportPoll(HostOverlayState *state) {
+    if (s_importPick.open && SDL_GetAtomicInt(&s_importPick.done)) {
+        char *path = s_importPick.path;
+        s_importPick.path = NULL;
+        s_importPick.open = 0;
+        s_import.picking = 0;
+        if (state->import && path) {
+            host_import_inbox[0] = '\0';
+            CardSession_Open(&s_import.session, path);
+            state->scroll = 0;
+            state->row = ImportRowOfAction(s_import.session.phase == CARD_SESSION_CHOOSE ? IMPORT_ACT_IMPORT : IMPORT_ACT_ANOTHER);
+        } else if (state->import && s_import.session.phase == CARD_SESSION_EMPTY && !s_import.session.file[0]) {
+            Host_ImportEnd(state);      /* the picker was cancelled before any file */
+        }
+        SDL_free(path);
+        state->dirty = 1;
+    }
+    if (state->import) {
+        int busy = Host_CardsBusy();
+        if (busy != s_import.busy) { s_import.busy = busy; state->dirty = 1; }
+    }
+}
+
+static void Host_ImportActivate(HostOverlayState *state, SDL_Window *parent) {
+    CardSession *session = &s_import.session;
+    if (session->phase == CARD_SESSION_HISTORY && state->row < session->rows) {
+        s_import.busy = Host_CardsBusy();
+        if (!s_import.busy && CardSession_HistoryActivate(session, state->row)) state->row = 0;
+        if (state->row >= ImportRowCount()) state->row = ImportRowCount() - 1;
+        state->scroll = 0;
+        ImportScrollTo(state);
+        state->dirty = 1;
+        return;
+    }
+    if (state->row < session->rows) {
+        CardSession_Toggle(session, state->row);
+        state->dirty = 1;
+        return;
+    }
+    switch (ImportActionAt(state->row)) {
+    case IMPORT_ACT_DEST: CardSession_CycleDest(session, 1); break;
+    case IMPORT_ACT_IMPORT:
+        s_import.busy = Host_CardsBusy();
+        if (s_import.busy || !session->plan.imports) break;
+        if (CardSession_Import(session) == CARD_IMPORT_DONE && host_import_inbox[0]) {
+            /* From the import folder: done with it, so it isn't offered again. */
+            CardTransfer_InboxDone(&session->store, host_import_inbox);
+            host_import_inbox[0] = '\0';
+        }
+        state->scroll = 0;
+        state->row = ImportRowOfAction(IMPORT_ACT_DONE);
+        break;
+    case IMPORT_ACT_UNDO:
+        CardSession_Undo(session);
+        state->row = ImportRowOfAction(IMPORT_ACT_DONE);
+        break;
+    case IMPORT_ACT_ANOTHER: Host_ImportPick(parent); break;
+    case IMPORT_ACT_CANCEL:
+    case IMPORT_ACT_DONE: Host_ImportEnd(state); return;
+    default: break;
+    }
+    state->dirty = 1;
+}
+
+static void Host_ImportMove(HostOverlayState *state, int step) {
+    int count = ImportRowCount();
+    if (!count) return;
+    int row = state->row + step;
+    if (row < 0) row = 0;
+    if (row >= count) row = count - 1;
+    if (row != state->row) {
+        state->row = row;
+        ImportScrollTo(state);
+        if (s_import.session.phase == CARD_SESSION_HISTORY) s_import.session.message[0] = '\0';  /* back to the row's hint */
+        state->dirty = 1;
+    }
+}
+
+static void Host_ImportSide(HostOverlayState *state, int step) {
+    if (ImportActionAt(state->row) == IMPORT_ACT_DEST) { CardSession_CycleDest(&s_import.session, step); state->dirty = 1; }
+}
+
+static int Host_ImportRowAt(SDL_Window *window, const HostOverlayState *state, float windowX, float windowY) {
+    float density = window ? SDL_GetWindowPixelDensity(window) : 1.0f;
+    if (density <= 0.0f) density = 1.0f;
+    float scale = s_overlayLayout.scale > 0.0f ? s_overlayLayout.scale : 1.0f;
+    return ImportRowAtDesign(state, (windowX * density - (float)s_overlayLayout.x) / scale,
+                             (windowY * density - (float)s_overlayLayout.y) / scale);
+}
+
+static void Host_ProcessImportEvent(HostOverlayState *state, const SDL_Event *event, SDL_Window *window) {
+    if (s_import.picking) return;       /* the system picker has the player's attention */
+    int choosing = s_import.session.phase == CARD_SESSION_CHOOSE;
+    if (event->type == SDL_EVENT_KEY_DOWN) {
+        switch (event->key.scancode) {
+        case SDL_SCANCODE_UP: case SDL_SCANCODE_W: Host_ImportMove(state, -1); break;
+        case SDL_SCANCODE_DOWN: case SDL_SCANCODE_S: Host_ImportMove(state, 1); break;
+        case SDL_SCANCODE_PAGEUP: Host_ImportMove(state, -IMPORT_LIST_ROWS); break;
+        case SDL_SCANCODE_PAGEDOWN: Host_ImportMove(state, IMPORT_LIST_ROWS); break;
+        case SDL_SCANCODE_LEFT: case SDL_SCANCODE_A: Host_ImportSide(state, -1); break;
+        case SDL_SCANCODE_RIGHT: case SDL_SCANCODE_D: Host_ImportSide(state, 1); break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+            if (!event->key.repeat) Host_ImportActivate(state, window);
+            break;
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE:
+            if (!event->key.repeat) Host_ImportEnd(state);
+            break;
+        default: break;
+        }
+    } else if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        switch (event->gbutton.button) {
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: Host_ImportMove(state, -1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: Host_ImportMove(state, 1); break;
+        case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER: Host_ImportMove(state, -IMPORT_LIST_ROWS); break;
+        case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: Host_ImportMove(state, IMPORT_LIST_ROWS); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: Host_ImportSide(state, -1); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: Host_ImportSide(state, 1); break;
+        case SDL_GAMEPAD_BUTTON_SOUTH: Host_ImportActivate(state, window); break;
+        case SDL_GAMEPAD_BUTTON_START:
+            if (choosing) { state->row = ImportRowOfAction(IMPORT_ACT_IMPORT); Host_ImportActivate(state, window); }
+            break;
+        case SDL_GAMEPAD_BUTTON_EAST: Host_ImportEnd(state); break;
+        default: break;
+        }
+    } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
+        int row = Host_ImportRowAt(window, state, event->motion.x, event->motion.y);
+        if (row >= 0 && row != state->row) { state->row = row; state->dirty = 1; }
+    } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+        if (event->button.button == SDL_BUTTON_RIGHT) { Host_ImportEnd(state); return; }
+        if (event->button.button != SDL_BUTTON_LEFT) return;
+        int row = Host_ImportRowAt(window, state, event->button.x, event->button.y);
+        if (row >= 0) { state->row = row; Host_ImportActivate(state, window); }
+    } else if (event->type == SDL_EVENT_MOUSE_WHEEL) {
+        state->scroll += event->wheel.y > 0 ? -1 : event->wheel.y < 0 ? 1 : 0;
+        int keep = state->row;
+        state->row = s_import.session.rows;     /* clamp the scroll without chasing the cursor */
+        ImportScrollTo(state);
+        state->row = keep;
+        state->dirty = 1;
+    }
+}
 #endif
 
 static void Host_ApplySettingsAction(
@@ -1969,6 +2628,12 @@ static void Host_ApplySettingsAction(
             state->status=NULL;state->dirty=1;return;
         }
 #endif
+#if defined(PE_MODS) && !defined(PE_PS5)
+        if(state->row==3){
+            if(activate_only){host_open_mods=1;state->open=0;}
+            return;
+        }
+#endif
 #ifdef PE_PS5
         if(activate_only || state->row<=1)Host_HdAction(state->row);
 #else
@@ -1976,9 +2641,37 @@ static void Host_ApplySettingsAction(
 #endif
         state->status=Host_HdStatus();state->dirty=1;return;
     } else if (state->page == HOST_PAGE_IMAGES) {
+#if HOST_CARD_IMPORT_UI
+        if (!activate_only && state->row == 5) {
+            s_exportPick.card = !s_exportPick.card;
+            state->status = NULL;
+            state->dirty = 1;
+            return;
+        }
+#endif
         if (!activate_only) {
             return;
         }
+#ifndef PE_PS5
+        if (state->row == 2) {
+#ifndef __ANDROID__
+            host_relaunch_setup = 1;
+#endif
+            state->quit = 1;
+            state->open = 0;
+            return;
+        }
+#endif
+#if HOST_CARD_IMPORT_UI
+        if (state->row == 5) {
+            Host_ExportPick(state, game);
+            return;
+        }
+        if (state->row == 3 || state->row == 4) {
+            Host_ImportBegin(state, NULL, state->row, state->row == 4, game);
+            return;
+        }
+#endif
         if (g_CdImageVolumes[state->row]) {
             state->status = "This image is already available.";
         } else {
@@ -2105,8 +2798,8 @@ static void Host_ProcessSettingsPointer(
         return;
     }
     if (state->page == HOST_PAGE_CONTROLS && hitRow == HOST_SPEED_BINDING + 1 &&
-        x < (float)(OVERLAY_PAD + OVERLAY_SPEED_STEP_W)) {
-        int action = x < (float)(OVERLAY_PAD + OVERLAY_SPEED_STEP_CENTRE) ? -1 : 1;
+        x < OverlayLabelX() + (float)OVERLAY_SPEED_STEP_W) {
+        int action = x < OverlayLabelX() + (float)OVERLAY_SPEED_STEP_CENTRE ? -1 : 1;
         Host_ApplySettingsAction(state, action, 0, game);
         return;
     }
@@ -2553,9 +3246,20 @@ static void Host_ProcessSettingsEvent(
         Host_ProcessScreenshotEvent(state, event, game, fallbackWindow);
         return;
     }
+#if HOST_CARD_IMPORT_UI
+    if (event->type == SDL_EVENT_DROP_FILE && event->drop.data && !s_import.picking) {
+        Host_ImportBegin(state, event->drop.data, state->import ? s_import.return_to : 3, 0, game);
+        return;
+    }
+    if (state->import) {
+        Host_ProcessImportEvent(state, event, fallbackWindow ? fallbackWindow : game);
+        return;
+    }
+#endif
 
     if (state->capturing_binding) {
-        if (event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_ESCAPE) {
+        if ((event->type == SDL_EVENT_KEY_DOWN && event->key.scancode == SDL_SCANCODE_ESCAPE) ||
+            (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN && event->button.button == SDL_BUTTON_RIGHT)) {
             state->capturing_binding = 0;
             state->dirty = 1;
             return;
@@ -2585,8 +3289,14 @@ static void Host_ProcessSettingsEvent(
             state->capturing_binding = 0;
             state->dirty = 1;
             /* Swap duplicates, keeping every original button reachable. An
-             * unbound speed binding has nothing to give back in a swap. */
-            for (int i = 0; i < HOST_BINDING_COUNT; ++i) {
+             * unbound speed binding has nothing to give back in a swap. Only the Settings
+             * combo (two buttons held together) may share game buttons, so it is checked
+             * against the other host bindings alone, and the rest skip its two slots. */
+            const int combo = target == HOST_SETTINGS_BINDING || target == HOST_SETTINGS2_BINDING;
+            const int first = combo ? HOST_GAME_BINDING_COUNT : 0;
+            const int last = HOST_BINDING_COUNT;
+            for (int i = first; i < last; ++i) {
+                if (!combo && (i == HOST_SETTINGS_BINDING || i == HOST_SETTINGS2_BINDING)) continue;
                 if (i != target && bindings[i] == binding && bindings[target] == unbound) {
                     static char message[64];
                     snprintf(message, sizeof(message), "Already used by %s.", host_button_names[i]);
@@ -2594,7 +3304,8 @@ static void Host_ProcessSettingsEvent(
                     return;
                 }
             }
-            for (int i = 0; i < HOST_BINDING_COUNT; ++i) {
+            for (int i = first; i < last; ++i) {
+                if (!combo && (i == HOST_SETTINGS_BINDING || i == HOST_SETTINGS2_BINDING)) continue;
                 if (i != target && bindings[i] == binding) {
                     bindings[i] = bindings[target];
                 }
@@ -2732,6 +3443,12 @@ static void Host_ProcessSettingsEvent(
                 state->dirty = 1;
             }
         }
+    } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN && event->button.button == SDL_BUTTON_RIGHT) {
+        /* Right click: as Escape, back a level or close. */
+#ifdef PE_PS5_GPU_NATIVE
+        if (!Host_SettingsBack(state))
+#endif
+        state->open = 0;
     } else if (event->type == SDL_EVENT_MOUSE_MOTION) {
         Host_ProcessSettingsPointer(state, event->motion.x, event->motion.y, 0, game, fallbackWindow);
     } else if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
@@ -2800,7 +3517,7 @@ static void Host_Settings(SDL_Window *game) {
         .page = HOST_PAGE_GRAPHICS,
 #endif
         .row = 0,
-        .bind_device = HOST_BIND_KEYBOARD,
+        .bind_device = HOST_BIND_DEFAULT,
         .capturing_binding = 0,
         .quit = 0,
         .dirty = 1,
@@ -2817,7 +3534,17 @@ static void Host_Settings(SDL_Window *game) {
     pe_mod_panel_set_native_close(Host_RegistryClose);
     if(host_registry_open_pending){host_registry_open_pending=0;Host_RegistryGoTo(&s_overlayState,host_registry_open_scope,host_registry_open_path);}
     #endif
+#if HOST_CARD_IMPORT_UI
+    if (host_import_drop[0]) {
+        Host_ImportBegin(&s_overlayState, host_import_drop, -1, 0, game);
+        host_import_drop[0] = '\0';
+    }
+#endif
     while (s_overlayState.open) {
+#if HOST_CARD_IMPORT_UI
+        Host_ImportPoll(&s_overlayState);
+        Host_ExportPoll(&s_overlayState);
+#endif
         int hd_was_busy=Host_HdBusy();Host_HdPoll();
         if(hd_was_busy || Host_HdBusy())s_overlayState.dirty=1;
         /* Each unified tab supplies its own selected-row context help. */
@@ -2852,7 +3579,16 @@ static void Host_Settings(SDL_Window *game) {
     s_overlayState.open = 0;
     Host_TraceAspectSelection("menu_resume", 1);
 
-    if (!Host_SaveOptions()) {
+    int saved = Host_SaveOptions();
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+    /* Setup wizard row: a new copy starts at the storage step once this one has saved. */
+    if (host_relaunch_setup && *host_executable) {
+        const char *args[] = {host_executable, "--setup", NULL};
+        SDL_Process *process = SDL_CreateProcess(args, false);
+        if (process) SDL_DestroyProcess(process);
+    }
+#endif
+    if (!saved) {
 #ifdef PE_PS5
         fprintf(stderr, "Could not save preferences; changes apply for this session.\n");
 #else
@@ -2887,6 +3623,9 @@ static void Host_Settings(SDL_Window *game) {
         host_open_assists=0;
         if(!quit)pe_mod_panel_open_page(host_pending_mod_page?host_pending_mod_page:"Playtest assists");host_pending_mod_page=NULL;
     }
+#endif
+#if defined(PE_MODS) && !defined(PE_PS5)
+    if(host_open_mods&&!host_setup_mode){host_open_mods=0;if(!quit)pe_mod_panel_open();}
 #endif
 #if PE_NATIVE_STATE_CPU_COMPONENTS
     if(!quit)CPE_StateUi_AfterModalClosed();
@@ -3086,6 +3825,7 @@ static int Host_CrashRoom(void) {
     return room;
 }
 
+#if PE_DESKTOP_MOD_DOWNLOADS
 static size_t Host_DiscardCurlWrite(char *ptr, size_t size, size_t nmemb, void *userdata) {
     (void)ptr;
     (void)userdata;
@@ -3157,6 +3897,18 @@ static int Host_UploadScreenshotFiles(
     curl_easy_cleanup(curl);
     return res == CURLE_OK && status >= 200 && status < 300;
 }
+#else
+/* Builds without the download services have no curl: webhook uploads report failure. */
+static int Host_UploadScreenshotFiles(
+    const char *url,
+    const char *png_path,
+    const char *json_path,
+    const char *summary_message
+) {
+    (void)url; (void)png_path; (void)json_path; (void)summary_message;
+    return 0;
+}
+#endif
 
 static char host_last_screenshot_png[4096];
 static char host_last_screenshot_json[4096];
@@ -3562,11 +4314,105 @@ static bool Host_ScreenshotTriggerEvent(const SDL_Event *event, SDL_Window *game
     return false;
 }
 
+static int Host_PadBindingHeld(SDL_Gamepad *pad, int binding) {
+    if (!pad || binding < 0) return 0;
+    if (binding == SDL_GAMEPAD_BUTTON_COUNT) return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
+    if (binding == SDL_GAMEPAD_BUTTON_COUNT + 1) return SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+    return binding < SDL_GAMEPAD_BUTTON_COUNT && SDL_GetGamepadButton(pad, (SDL_GamepadButton)binding);
+}
+
+static struct { SDL_JoystickID id; int held; } host_settings_pads[16];
+static int host_settings_keys_held;
+
+/* Both Settings inputs held (or the one bound) open the menu; the inputs still reach the game. */
+static bool Host_SettingsBindingEvent(const SDL_Event *event, SDL_Window *game) {
+    const int first = host_options.buttons[HOST_SETTINGS_BINDING];
+    const int second = host_options.buttons[HOST_SETTINGS2_BINDING];
+    if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
+        const int a = host_options.keys[HOST_SETTINGS_BINDING], b = host_options.keys[HOST_SETTINGS2_BINDING];
+        const bool *keys = SDL_GetKeyboardState(NULL);
+        int held;
+        if (a == HOST_UNBOUND_KEY && b == HOST_UNBOUND_KEY) return false;
+        if ((int)event->key.scancode != a && (int)event->key.scancode != b) return false;
+        held = (a == HOST_UNBOUND_KEY || keys[a]) && (b == HOST_UNBOUND_KEY || keys[b]);
+        if (held && !host_settings_keys_held && event->type == SDL_EVENT_KEY_DOWN) {
+            host_settings_keys_held = 1;
+            Host_Settings(game);
+            return true;
+        }
+        host_settings_keys_held = held;
+        return false;
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_REMOVED) {
+        for (unsigned i = 0; i < 16; ++i)
+            if (host_settings_pads[i].id == event->gdevice.which) host_settings_pads[i].id = host_settings_pads[i].held = 0;
+        return false;
+    }
+    SDL_JoystickID device;
+    if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || event->type == SDL_EVENT_GAMEPAD_BUTTON_UP) {
+        if (event->gbutton.button != first && event->gbutton.button != second) return false;
+        device = event->gbutton.which;
+    } else if (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION) {
+        const int trigger = event->gaxis.axis == SDL_GAMEPAD_AXIS_LEFT_TRIGGER ? SDL_GAMEPAD_BUTTON_COUNT
+                          : event->gaxis.axis == SDL_GAMEPAD_AXIS_RIGHT_TRIGGER ? SDL_GAMEPAD_BUTTON_COUNT + 1 : -1;
+        if (trigger < 0 || (trigger != first && trigger != second)) return false;
+        device = event->gaxis.which;
+    } else return false;
+    if (first < 0 && second < 0) return false;
+    SDL_Gamepad *pad = SDL_GetGamepadFromID(device);
+    const int held = (first < 0 || Host_PadBindingHeld(pad, first)) && (second < 0 || Host_PadBindingHeld(pad, second));
+    unsigned slot;
+    for (slot = 0; slot < 16; ++slot) if (host_settings_pads[slot].id == device) break;
+    if (slot == 16)
+        for (slot = 0; slot < 16; ++slot) if (!host_settings_pads[slot].id) break;
+    if (slot == 16) return false;
+    const int was = host_settings_pads[slot].held;
+    host_settings_pads[slot].id = device;
+    host_settings_pads[slot].held = held;
+    if (held && !was) {
+        Host_Settings(game);
+        /* The modal menu consumes releases and may change these bindings or
+         * disconnect the pad. Refresh the latch before the next event batch;
+         * otherwise two freshly pumped presses can look like the old hold. */
+        pad = SDL_GetGamepadFromID(device);
+        const int current_first = host_options.buttons[HOST_SETTINGS_BINDING];
+        const int current_second = host_options.buttons[HOST_SETTINGS2_BINDING];
+        host_settings_pads[slot].id = pad ? device : 0;
+        host_settings_pads[slot].held = pad && (current_first >= 0 || current_second >= 0) &&
+            (current_first < 0 || Host_PadBindingHeld(pad, current_first)) &&
+            (current_second < 0 || Host_PadBindingHeld(pad, current_second));
+        return true;
+    }
+    return false;
+}
+
+#ifndef PE_PS5
+static void Host_Setup(SDL_Window *game) {
+    host_setup_mode = 1;
+    for (;;) {
+        host_open_mods = 0;
+        Host_Settings(game);
+#ifdef PE_MODS
+        if (host_open_mods && pe_mod_panel_open()) continue;
+#endif
+        break;
+    }
+    host_open_mods = 0;
+    host_setup_mode = 0;
+}
+#endif
+
 static bool Host_SettingsEvent(const SDL_Event *event) {
 #ifdef PE_PS5_GPU_NATIVE
     if(s_install.active)return Host_InstallerEvent(event)!=0;
 #endif
     SDL_Window *game = Psyz_GetWindow_SDL3();
+#ifndef PE_PS5
+    if (host_setup_pending && game && !s_overlayState.open) {
+        host_setup_pending = 0;
+        Host_Setup(game);
+    }
+#endif
 #if PE_NATIVE_STATE_CPU_COMPONENTS
     if(!s_overlayState.prompt&&!s_overlayState.capturing_binding && Host_StateChord(event))return true;
 #endif
@@ -3603,6 +4449,17 @@ static bool Host_SettingsEvent(const SDL_Event *event) {
         if (!event->key.repeat) {
             Host_Settings(game);
         }
+        return true;
+    }
+#if HOST_CARD_IMPORT_UI
+    /* A memory card or save dropped on the window: the import panel opens over the paused game. */
+    if (event->type == SDL_EVENT_DROP_FILE && event->drop.data && game) {
+        SDL_strlcpy(host_import_drop, event->drop.data, sizeof(host_import_drop));
+        Host_Settings(game);
+        return true;
+    }
+#endif
+    if (Host_SettingsBindingEvent(event, game)) {
         return true;
     }
     if (Host_ScreenshotTriggerEvent(event, game)) {
@@ -3717,7 +4574,7 @@ static void Host_DescribeCrash(char *out, size_t size) {
                      "Graphics: render resolution %ux (renderer %ux), fullscreen %s, aspect ratio %s, "
 #endif
                      "dithering %s, geometry correction %s, antialiasing %s, model textures %s, "
-                     "dynamic lighting %s, effect geometry %s\r\n"
+                     "dynamic lighting %s, effect geometry %s, VSync %s\r\n"
                      "Audio: master volume %u%%\r\n"
                      "Controls: speed-up %ux while %s, field run threshold %u\r\n"
                      "Discs: disc 1 %s, disc 2 %s\r\n",
@@ -3735,6 +4592,7 @@ static void Host_DescribeCrash(char *out, size_t size) {
                      kFilterNames[host_options.model_filtering != 0],
                      kSwitchNames[host_options.dynamic_lighting != 0],
                      kSwitchNames[host_options.effect_geometry_correction != 0],
+                     host_options.vsync == HOST_VSYNC_ON ? "On" : host_options.vsync == HOST_VSYNC_OFF ? "Off" : "Auto",
                      host_options.volume, host_options.speed_factor,
                      host_options.speed_toggle ? "toggled on" : "held",
                      host_options.analog_run_threshold, Host_CrashFileName(host_options.discs[0]),
@@ -3762,9 +4620,10 @@ static void Host_DescribeCrash(char *out, size_t size) {
 /* Crash report room snapshot: what a save made at the start of the current
  * room would hold, file offsets 0x100 up to the checksum at 0x1C8C (Aya,
  * items, key items, equipment, storage, then script variables, day and Aya's
- * battle record), and with mods the save's free tail from 0x1C90 (each mod's
- * per-save data, filled by the mods' save write handlers into a blank card
- * block; its layout depends on the mods loaded). Taken whole each time a room
+ * battle record), and with mods the save's free tail from 0x1C90 and the
+ * companion file's sections (each mod's per-save data, packed from memory with
+ * no mod code running, one checksum over all of it; PE Restore publishes the
+ * companion with the rebuilt save). Taken whole each time a room
  * starts outside a battle, on the game thread, so a save can be rebuilt from
  * any report and the crash handler only copies it out. Two copies: a crash
  * while one is being taken reports the other, never a part of one.
@@ -3775,8 +4634,7 @@ static void Host_DescribeCrash(char *out, size_t size) {
 typedef struct HostRoomSnapshot {
     u8 data[0x12E4 + 0x8A8];
 #ifdef PE_MODS
-    u8 card[0x2000];
-    int have_mod_tail;
+    PeModRecoverySnapshot recovery;
 #endif
     int room, story_day, links_fixed;
     u32 vblank;
@@ -3784,6 +4642,9 @@ typedef struct HostRoomSnapshot {
 
 static HostRoomSnapshot host_room_snapshots[2];
 static SDL_AtomicInt host_room_snapshot = {-1}; /* the complete copy, -1: none yet */
+#ifdef PE_MODS
+static unsigned host_room_snapshots_skipped; /* rooms since then whose mods' data couldn't be taken */
+#endif
 
 static void Host_TakeRoomSnapshot(void) {
     static SaveRuntimeState header;
@@ -3811,13 +4672,77 @@ static void Host_TakeRoomSnapshot(void) {
     g_AyaBattleState.attributes = attributes;
     if (!have_tail) return;
 #ifdef PE_MODS
-    memset(snapshot->card, 0, sizeof(snapshot->card));
-    snapshot->have_mod_tail = pe_mod_snapshot_save_tail(snapshot->card) == 0;
+    /* Never publish new native bytes with absent or stale companion state: while a complete
+     * snapshot exists, it stays when this room's mods' data can't be taken (mod code running, a
+     * purchase in flight, mods' data over capacity). With none to keep, the native bytes are still
+     * published, marked as having no mods' data (version 0), so a report can always rebuild the game's own save. */
+    if (pe_mod_snapshot_recovery(snapshot->data, sizeof(snapshot->data), &snapshot->recovery) < 0) {
+        const int current = SDL_GetAtomicInt(&host_room_snapshot);
+        if (current >= 0 && host_room_snapshots[current].recovery.version) {
+            ++host_room_snapshots_skipped;
+            return;
+        }
+        snapshot->recovery.version = 0;
+        snapshot->recovery.companion_size = 0;
+    } else {
+        host_room_snapshots_skipped = 0;
+    }
 #endif
     snapshot->room = Host_CrashRoom();
     snapshot->story_day = g_GameState.current_story_day;
     snapshot->vblank = g_BootHostVBlankCount;
     SDL_SetAtomicInt(&host_room_snapshot,(int)(snapshot - host_room_snapshots));
+}
+
+/* --test-save-after: the save menu's save to memory card 1, slot 1, without
+ * the menu: Save_BuildHeader, then Save_BuildCardFile (the save data, every
+ * mod's save write handler, the checksum) on the path the menu formats for an
+ * empty card's first slot, written whole to that card file. Only in the free
+ * field (no battle, event, menu or movie), where a phone is used. The game's
+ * own header fields and Aya's record links are put back as for the room
+ * snapshot above. */
+static int Host_TestSave(void) {
+    static SaveRuntimeState header;
+    char path[0x20], target[4096], temporary[4120];
+    if ((g_GameStateFlags & 0x2006u) || (g_GameStateFlagsWord & 0xB600u) ||
+        g_GameState.scene_audio.tracks.movie_active)
+        return 0;
+    BattleStateTail *action = g_AyaBattleState.action;
+    BattleAttributes *attributes = g_AyaBattleState.attributes;
+    const int transfer = D_800A5D50;
+    memcpy(&header, &g_SaveRuntimeState, sizeof(header));
+    Save_BuildHeader();
+    if (action && action != &g_SavedBattleStateTail) g_AyaBattleState.action = &g_SavedBattleStateTail;
+    if (attributes && attributes != &g_BattleEquipStateBlock) g_AyaBattleState.attributes = &g_BattleEquipStateBlock;
+    snprintf(path, sizeof(path), g_MemCardFilenameFormatPtr, 0, '0', 'A');
+    const int built = Save_BuildCardFile(path);
+    g_AyaBattleState.action = action;
+    g_AyaBattleState.attributes = attributes;
+    memcpy(&g_SaveRuntimeState, &header, sizeof(header));
+    D_800A5D50 = transfer;
+    Psyz_AdjustPath(target, path, sizeof(target));
+    snprintf(temporary, sizeof(temporary), "%s.tmp", target);
+    SDL_IOStream *io = built < 0 ? NULL : SDL_IOFromFile(temporary, "wb");
+    int ok = io && SDL_WriteIO(io, g_MemCardFileBuffer, sizeof(g_MemCardFileBuffer)) == sizeof(g_MemCardFileBuffer);
+    if (io && !SDL_CloseIO(io)) ok = 0;
+    if (ok) {
+#ifdef PE_MODS
+        ok = pe_mod_save_publish(temporary, target);
+        if (ok) pe_mod_save_committed(target);
+#else
+        SDL_RemovePath(target);
+        ok = SDL_RenamePath(temporary, target);
+#endif
+    }
+#ifdef PE_MODS
+    /* As the save menu does: a failed save must not leave a staged companion behind. */
+    if (!ok) pe_mod_save_cancelled();
+#endif
+    if (!ok) SDL_RemovePath(temporary);
+    fprintf(stderr, "Test save: %s %s at VBlank %u\n", ok ? "wrote" : built < 0 ? "refused" : "failed to write",
+            target, (unsigned)g_BootHostVBlankCount);
+    fflush(stderr);
+    return 1;
 }
 
 static void Host_CrashHex(char *out, size_t size, size_t *used, const u8 *data, size_t count, unsigned address) {
@@ -3850,34 +4775,350 @@ static void Host_DescribeSaveData(char *out, size_t size) {
     Host_CrashHex(out, size, &used, snapshot->data, sizeof(snapshot->data), 0x100u);
 #ifdef PE_MODS
     Host_CrashAppend(out, size, &used, "\r\n== Save tail (save file bytes from 0x1C90) ==\r\n");
-    if (snapshot->have_mod_tail) {
-        Host_CrashHex(out, size, &used, snapshot->card + 0x1C90, sizeof(snapshot->card) - 0x1C90, 0x1C90u);
-    } else {
+    if (!snapshot->recovery.version) {
         Host_CrashAppend(out, size, &used,
-                         "Not available: mod code was running when the room started, so the mods' save data was not taken.\r\n");
+                         "Not available: the mods' save data could not be taken when the room started.\r\n");
+        return;
+    }
+    Host_CrashHex(out, size, &used, snapshot->recovery.card + 0x1C90, 0x2000 - 0x1C90, 0x1C90u);
+    Host_CrashAppend(out, size, &used,
+                     "\r\n== Mod recovery snapshot v1 ==\r\n"
+                     "Native bytes: %u\r\nTail bytes: %u\r\nCompanion bytes: %u\r\nSnapshot CRC32: %08X\r\n",
+                     (unsigned)sizeof(snapshot->data), 0x2000u - 0x1C90u, snapshot->recovery.companion_size,
+                     snapshot->recovery.checksum);
+    if (host_room_snapshots_skipped) {
+        Host_CrashAppend(out, size, &used,
+                         "Note: this is the last complete snapshot; the mods' data of %u newer room(s) could not be taken.\r\n",
+                         host_room_snapshots_skipped);
+    }
+    if (snapshot->recovery.companion_size) {
+        Host_CrashAppend(out, size, &used, "\r\n== Mod companion (PEEX v1, snapshot bytes from 0x0000) ==\r\n");
+        Host_CrashHex(out, size, &used, snapshot->recovery.companion, snapshot->recovery.companion_size, 0);
     }
 #endif
 }
 
+/* Select portable storage before any preferences, cards, mods or installer
+ * paths are initialized. An explicit PE_CONFIG_HOME remains authoritative.
+ * RecompLauncher passes its data folder as RECOMPLAUNCHER_DATA; it wins over
+ * portable.txt, but not over --portable. */
+static int Host_ConfigurePortable(int *argc, char **argv) {
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+    int requested = 0, count = 1;
+    for (int i = 1; i < *argc; ++i) {
+        if (!strcmp(argv[i], "--portable")) requested = 1;
+        else argv[count++] = argv[i];
+    }
+    *argc = count; argv[count] = NULL;
+    const char *override = SDL_getenv("PE_CONFIG_HOME");
+    const char *launcher = SDL_getenv("RECOMPLAUNCHER_DATA");
+    if (!requested && !(override && *override) && launcher && *launcher) {
+        if (!SDL_CreateDirectory(launcher) ||
+            !SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "PE_CONFIG_HOME", launcher, true)) {
+            fprintf(stderr, "Cannot prepare the launcher's data folder: %s\n", SDL_GetError());
+            return 0;
+        }
+        return 1;
+    }
+    const char *base = SDL_GetBasePath();
+    if (!base) return !requested;
+    char directory[4096], marker[4096], data[4096];
+    int n = snprintf(directory, sizeof(directory), "%s", base);
+    if (n < 0 || (size_t)n >= sizeof(directory)) return 0;
+#ifdef __APPLE__
+    /* User data must be beside the signed .app, never inside its bundle. */
+    char *bundle = strstr(directory, ".app/Contents/");
+    if (bundle) {
+        while (bundle > directory && bundle[-1] != '/') --bundle;
+        *bundle = '\0';
+    }
+#endif
+    n = snprintf(marker, sizeof(marker), "%sportable.txt", directory);
+    if (n < 0 || (size_t)n >= sizeof(marker)) return 0;
+    SDL_PathInfo info;
+    requested |= SDL_GetPathInfo(marker, &info) && info.type == SDL_PATHTYPE_FILE;
+    if (!requested || (override && *override)) return 1;
+    n = snprintf(data, sizeof(data), "%suserdata", directory);
+    if (n < 0 || (size_t)n >= sizeof(data) || !SDL_CreateDirectory(data) ||
+        !SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "PE_CONFIG_HOME", data, true)) {
+        fprintf(stderr, "Cannot prepare portable storage beside the application: %s\n", SDL_GetError());
+        return 0;
+    }
+#else
+    (void)argc; (void)argv;
+#endif
+    return 1;
+}
+
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+/* Save import from the command line (save import design, step 3): the same import, plan and
+ * journal the import screen will use, with no window or disc. */
+static int Host_CardRoot(char *out, size_t size) {
+    const char *override = SDL_getenv("PE_CONFIG_HOME");
+    int n;
+    if (override && *override) n = snprintf(out, size, "%s/memory-cards", override);
+    else {
+#if defined(__linux__) && !defined(__ANDROID__)
+        const char *xdg = SDL_getenv("XDG_CONFIG_HOME"), *home = SDL_getenv("HOME");
+        if (xdg && *xdg) n = snprintf(out, size, "%s/parasite-eve/memory-cards", xdg);
+        else if (home) n = snprintf(out, size, "%s/.config/parasite-eve/memory-cards", home);
+        else return 0;
+#else
+        char *pref = SDL_GetPrefPath("", "Parasite Eve");
+        if (!pref) return 0;
+        n = snprintf(out, size, "%smemory-cards", pref);
+        SDL_free(pref);
+#endif
+    }
+    return n > 0 && (size_t)n < size;
+}
+
+static void Host_CardPrintPlan(const CardImportSource *source, const CardPlan *plan, int done) {
+    for (int i = 0; i < plan->count; ++i) {
+        const CardPlanItem *item = &plan->items[i];
+        const char *name = source->candidates[item->candidate].name;
+        printf("  %-20s  ", *name ? name : "(no name)");
+        if (item->verdict == CARD_OK)
+            printf("%s Card %d, Slot %c\n", done ? "added to" : "would go to", item->card + 1, 'A' + item->letter);
+        else if (item->verdict == CARD_ALREADY_THERE)
+            printf("skipped: already on Card %d, Slot %c\n", item->card + 1, 'A' + item->letter);
+        else printf("skipped: %s\n", CardVerdict_Text(item->verdict));
+        if (item->notes & CARD_NOTE_DIRECTORY) printf("  %20s  note: %s\n", "", CardPlan_NoteText(CARD_NOTE_DIRECTORY));
+    }
+}
+
+static int Host_CardList(const CardStore *store) {
+    static char ids[50][CARD_OP_ID_SIZE];
+    CardSlots usa, japan;
+    CardStore_Scan(store, &g_CardProfileUsa, &usa);
+    CardStore_Scan(store, &g_CardProfileJapan, &japan);
+    printf("Memory cards: %s\n", store->root);
+    for (int card = 0; card < CARD_PORTS; ++card) {
+        printf("  Card %d:", card + 1);
+        int any = 0;
+        for (int letter = 0; letter < CARD_SLOTS; ++letter)
+            if (usa.used[card][letter] || japan.used[card][letter]) { printf(" %c", 'A' + letter); any = 1; }
+        printf("%s\n", any ? "" : " empty");
+    }
+    CardOp *op = SDL_malloc(sizeof(*op));
+    int count = op ? CardJournal_List(store, ids, 50) : 0;
+    printf("History (newest first):%s\n", count ? "" : " none");
+    for (int i = 0; i < count; ++i) {
+        int loaded = CardJournal_Load(store, ids[i], op);
+        if (loaded < 0) { printf("  %s  (from a newer version)\n", ids[i]); continue; }
+        if (!loaded) { printf("  %s  (unreadable)\n", ids[i]); continue; }
+        int saves = 0;
+        for (int f = 0; f < op->count; ++f) saves += !op->files[f].replaced;
+        printf("  %s  %s, %s, %d save%s  %s\n", op->id, op->kind, CardJournal_StateText(op->state),
+               saves, saves == 1 ? "" : "s", op->source);
+    }
+    SDL_free(op);
+    return EXIT_SUCCESS;
+}
+
+/* --card history (restore == NULL) and --card restore 1A/<version file>. Both releases' saves. */
+static int Host_CardHistoryCli(CardStore *store, const char *restore) {
+    static const CardProfile *const profiles[] = {&g_CardProfileUsa, &g_CardProfileJapan};
+    CardVersion *versions = SDL_calloc(CARD_HISTORY_MAX, sizeof(CardVersion));
+    int listed = 0, code = EXIT_FAILURE;
+    if (!versions) return EXIT_FAILURE;
+    if (CardStore_Lock(store) == CARD_LOCK_OK) { CardJournal_Recover(store); CardStore_Unlock(store); }
+    for (size_t p = 0; p < sizeof(profiles) / sizeof(profiles[0]); ++p) {
+        int count = CardHistory_List(store, profiles[p], versions, CARD_HISTORY_MAX);
+        for (int i = 0; i < count; ++i) {
+            const CardVersion *v = &versions[i];
+            char name[80];
+            snprintf(name, sizeof(name), "%d%c/%s", v->card + 1, 'A' + v->letter, v->file);
+            if (!restore) {
+                if (!listed++) printf("Earlier saves kept for each slot, newest first (restore with --card restore <name>):\n");
+                printf("  %-44s %s  %s\n", name, profiles[p]->release, v->title[0] ? v->title : v->name);
+                continue;
+            }
+            if (strcmp(name, restore)) continue;
+            char id[CARD_OP_ID_SIZE];
+            switch (CardHistory_Restore(store, profiles[p], v, id)) {
+            case CARD_RESTORE_OK:
+                printf("Restored Card %d, Slot %c. The save it replaced was kept; to switch back: --card undo %s\n",
+                       v->card + 1, 'A' + v->letter, id);
+                code = EXIT_SUCCESS;
+                break;
+            case CARD_RESTORE_SAME: printf("Card %d, Slot %c already holds this save; nothing was changed.\n", v->card + 1, 'A' + v->letter); code = EXIT_SUCCESS; break;
+            case CARD_RESTORE_BUSY: fprintf(stderr, "The memory cards are busy; try again in a moment.\n"); break;
+            case CARD_RESTORE_NOT_FOUND: fprintf(stderr, "That version is gone. See --card history.\n"); break;
+            default: fprintf(stderr, "The restore failed; nothing was changed.\n"); break;
+            }
+            SDL_free(versions);
+            return code;
+        }
+    }
+    SDL_free(versions);
+    if (restore) { fprintf(stderr, "No kept save %s. See --card history.\n", restore); return EXIT_FAILURE; }
+    if (!listed) printf("No earlier saves kept yet. When the game saves over a slot, the old save is kept here.\n");
+    return EXIT_SUCCESS;
+}
+
+static int Host_CardCli(int argc, char **argv) {
+    static const char usage[] =
+        "Usage: --card import <file> [--dry-run] [--to 1|2] [--release usa|japan]\n"
+        "       --card undo <operation>\n"
+        "       --card list\n"
+        "       --card history\n"
+        "       --card restore <version>\n"
+        "       --card export 1|2 <file.mcd>\n"
+        "Imports never overwrite a save. Every import and restore can be undone; see --card list for operations.\n"
+        "--card history lists the earlier saves kept for each slot; restore one by the name it shows (1A/...).\n";
+    char root[4096];
+    CardStore store;
+    if (argc < 1) { fputs(usage, stderr); return EXIT_FAILURE; }
+    if (!Host_CardRoot(root, sizeof(root)) || !CardStore_Init(&store, root)) {
+        fprintf(stderr, "Cannot open the memory card folder.\n");
+        return EXIT_FAILURE;
+    }
+    if (!strcmp(argv[0], "list") && argc == 1) {
+        if (CardStore_Lock(&store) == CARD_LOCK_OK) { CardJournal_Recover(&store); CardStore_Unlock(&store); }
+        return Host_CardList(&store);
+    }
+    if (!strcmp(argv[0], "undo") && argc == 2) {
+        CardOp *op = SDL_calloc(1, sizeof(*op));
+        if (!op) return EXIT_FAILURE;
+        CardLockResult lock = CardStore_Lock(&store);
+        if (lock != CARD_LOCK_OK) {
+            fprintf(stderr, lock == CARD_LOCK_BUSY ? "The memory cards are busy; try again in a moment.\n"
+                                                   : "Cannot lock the memory cards.\n");
+            SDL_free(op);
+            return EXIT_FAILURE;
+        }
+        CardJournal_Recover(&store);
+        CardUndoResult result = CardJournal_Undo(&store, argv[1], op);
+        CardStore_Unlock(&store);
+        int code = EXIT_FAILURE;
+        switch (result) {
+        case CARD_UNDO_OK:
+            printf("Undid %s (%s from %s):\n", op->id, op->kind, op->source);
+            for (int i = 0; i < op->count; ++i) {
+                const CardOpFile *f = &op->files[i];
+                printf("  Card %d %s: %s\n", f->card + 1, f->name,
+                       f->outcome == CARD_FILE_REMOVED ? "taken back (kept in the history folder)"
+                       : f->outcome == CARD_FILE_RETURNED ? "put back"
+                       : f->outcome == CARD_FILE_KEPT ? (f->replaced ? "left in the history folder: the slot is in use again"
+                                                                     : "kept: it was saved over since")
+                       : "already gone");
+            }
+            code = EXIT_SUCCESS;
+            break;
+        case CARD_UNDO_NOT_FOUND: fprintf(stderr, "No operation %s. See --card list.\n", argv[1]); break;
+        case CARD_UNDO_NOT_DONE: fprintf(stderr, "Operation %s is already %s.\n", argv[1], CardJournal_StateText(op->state)); break;
+        case CARD_UNDO_NEWER: fprintf(stderr, "Operation %s was made by a newer version; undo it there.\n", argv[1]); break;
+        default: fprintf(stderr, "Could not undo %s; nothing that couldn't be taken back was changed.\n", argv[1]); break;
+        }
+        SDL_free(op);
+        return code;
+    }
+    if (!strcmp(argv[0], "export") && argc == 3 && (!strcmp(argv[1], "1") || !strcmp(argv[1], "2"))) {
+        uint8_t *image = SDL_malloc(CARD_IMAGE_SIZE);
+        int card = argv[1][0] - '1', count = image ? CardTransfer_ExportImage(&store, card, image) : -1;
+        if (count < 0) fprintf(stderr, "Cannot read Card %d.\n", card + 1);
+        else if (!SDL_SaveFile(argv[2], image, CARD_IMAGE_SIZE)) { fprintf(stderr, "Cannot write %s.\n", argv[2]); count = -1; }
+        else printf("Card %d: %d save%s written to %s (a raw memory card any PS1 emulator reads).\n",
+                    card + 1, count, count == 1 ? "" : "s", argv[2]);
+        SDL_free(image);
+        return count < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+    if ((!strcmp(argv[0], "history") && argc == 1) || (!strcmp(argv[0], "restore") && argc == 2))
+        return Host_CardHistoryCli(&store, argc == 2 ? argv[1] : NULL);
+    if (strcmp(argv[0], "import") || argc < 2) { fputs(usage, stderr); return EXIT_FAILURE; }
+
+    const char *file = argv[1];
+    const CardProfile *profile = NULL;
+    CardChoices choices = {NULL, -1};
+    int dry_run = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (!strcmp(argv[i], "--dry-run")) dry_run = 1;
+        else if (!strcmp(argv[i], "--to") && i + 1 < argc && (!strcmp(argv[i + 1], "1") || !strcmp(argv[i + 1], "2")))
+            choices.card = argv[++i][0] - '1';
+        else if (!strcmp(argv[i], "--release") && i + 1 < argc && !strcmp(argv[i + 1], "usa")) { profile = &g_CardProfileUsa; ++i; }
+        else if (!strcmp(argv[i], "--release") && i + 1 < argc && !strcmp(argv[i + 1], "japan")) { profile = &g_CardProfileJapan; ++i; }
+        else { fputs(usage, stderr); return EXIT_FAILURE; }
+    }
+    CardImportSource source;
+    CardPlan *plan = SDL_calloc(1, sizeof(*plan));
+    int loaded = plan ? CardImport_Load(file, &source) : 0;
+    if (loaded <= 0) {
+        fprintf(stderr, loaded < 0 ? "%s is not a memory card or save this version can read (.mcd, .mcr, .srm, .gme, .mcs, or a save file).\n"
+                                   : "Cannot read %s.\n", file);
+        CardImport_Free(&source);
+        SDL_free(plan);
+        return EXIT_FAILURE;
+    }
+    if (!profile) profile = CardImport_GuessProfile(&source);
+    /* The journal records where the saves came from: whole, so it still means something later. */
+    if (file[0] != '/' && !(file[0] && file[1] == ':')) {
+        char *cwd = SDL_GetCurrentDirectory();
+        if (cwd) snprintf(source.path, sizeof(source.path), "%s%s", cwd, file);
+        SDL_free(cwd);
+    }
+    printf("%s: %d file%s, %s saves\n", file, source.count, source.count == 1 ? "" : "s", profile->release);
+    int code = EXIT_SUCCESS;
+    if (dry_run) {
+        CardImport_Plan(&store, profile, &source, &choices, plan);
+        Host_CardPrintPlan(&source, plan, 0);
+        printf("Dry run: nothing was changed. %d save%s would be imported.\n", plan->imports, plan->imports == 1 ? "" : "s");
+    } else {
+        char id[CARD_OP_ID_SIZE];
+        switch (CardImport_Apply(&store, profile, &source, &choices, plan, id)) {
+        case CARD_IMPORT_DONE:
+            Host_CardPrintPlan(&source, plan, 1);
+            printf("Imported %d save%s. To take %s back: --card undo %s\n", plan->imports,
+                   plan->imports == 1 ? "" : "s", plan->imports == 1 ? "it" : "them", id);
+            break;
+        case CARD_IMPORT_NOTHING:
+            Host_CardPrintPlan(&source, plan, 0);
+            printf("Nothing to import; nothing was changed.\n");
+            break;
+        case CARD_IMPORT_BUSY:
+            fprintf(stderr, "The memory cards are busy; try again in a moment.\n");
+            code = EXIT_FAILURE;
+            break;
+        default:
+            fprintf(stderr, "The import failed; any save it had added was taken back.\n");
+            code = EXIT_FAILURE;
+            break;
+        }
+    }
+    CardImport_Free(&source);
+    SDL_free(plan);
+    return code;
+}
+#endif
+
 static void Host_PrintHelp(const char *program_name) {
     printf(
-        "Usage: %s [--disc <USA Disc 1 CUE/BIN>] [--disc2 <USA Disc 2 CUE/BIN>] [--choose-discs] "
+        "Usage: %s [--game <Disc 1 CUE/BIN/CHD>] [--disc <Disc 1 CUE/BIN/CHD>] [--disc2 <Disc 2 CUE/BIN/CHD>] [--choose-discs] "
         "[--geometry-correction 0|1] [--antialiasing 0|1] [--model-filtering 0|1] [--widescreen 0|1] [--frame-interpolation 0|1] "
         "[--dynamic-lighting 0|1] [--effect-geometry-correction 0|1] "
         "[--headless | --headless-gpu] [--internal-resolution 1..8] [--frame-limit N] [--control-at N] "
         "[--dump-vram PATH] [--dump-frame PATH] [--dump-audio PATH] [--pad-at VBLANK:BUTTON_MASK ...] "
-        "[--test-crash-after N | --test-abort-after N]\n",
+        "[--test-crash-after N | --test-abort-after N] [--test-save-after N] [--test-ignore-hit-reactions]\n",
         program_name
     );
     printf("--download-backgrounds / --verify-backgrounds manage the optional HD pack without opening a window.\n");
-    printf("Without --disc, opens a native multi-select CUE/BIN dialog. --choose-discs selects new images. ESC opens desktop settings.\n");
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+    printf("--card import <file> [--dry-run] [--to 1|2] / --card undo <operation> / --card list import\n"
+           "emulator memory cards and saves without opening a window; imports never overwrite and can be undone.\n");
+#endif
+    printf("--portable or portable.txt beside the application keeps settings, cards and mods in its userdata directory. PE_CONFIG_HOME overrides this location.\n");
+    printf("--game works like --disc for Disc 1 but keeps a saved Disc 2, so one launch argument is enough for a two-disc setup.\n");
+    printf("Without --disc, opens a native multi-select CUE/BIN/CHD dialog. --choose-discs selects new images. ESC opens desktop settings.\n");
+    printf("--setup opens the setup wizard (every settings page and the Mods menu) before the game starts, as on the first launch.\n");
     printf("--headless uses native-resolution software rendering; --headless-gpu keeps the actual GPU window hidden and supports internal scaling.\n");
     printf("--dump-frame writes the rendered display as RGB888 PPM at each control/terminal boundary.\n");
     printf("--dump-audio writes stereo 44100 Hz signed-16-bit little-endian PCM; requires headless and PSYZ_AUDIO_CLOCK=video.\n");
     printf("Headless editor capture: lighting-export PATH writes the original posed Aya mesh and PATH.vram (requires --dump-vram).\n");
-    printf("Headless control: --control-at N pauses for stdin commands: advance FRAMES BUTTON_MASK, graphics PGXP AA FILTER (0/1; advances 8 blanks), or quit (requires --frame-limit).\n");
+    printf("Headless control: --control-at N pauses for stdin commands: advance FRAMES BUTTON_MASK, mouse X Y move|left|right|middle|up|down FRAMES (at a 320x224 screen point), graphics PGXP AA FILTER (0/1; advances 8 blanks), or quit (requires --frame-limit).\n");
     printf("Headless fixtures only: --diagnostic-hp-at VBLANK:EXPECTED_HP:VALUE (requires --frame-limit; output is marked coverage-only)\n");
     printf("--test-crash-after N / --test-abort-after N crash on purpose at VBlank N to check the crash report (its path is printed).\n");
+    printf("--test-ignore-hit-reactions lands every hit as a plain hit (no criticals or grazes), for route replays recorded that way.\n");
+    printf("--test-save-after N saves to memory card 1, slot 1 at the first free field frame from VBlank N, as the save menu does (the file is printed).\n");
 }
 
 static int Host_ParsePadEventArg(const char *spec, int argc) {
@@ -3945,9 +5186,34 @@ static int Host_ParseHealthEventArg(const char *cursor, int argc) {
     return 1;
 }
 
+#ifndef PE_PS5
+/* Portable mode: a "userdata" folder beside the executable holds the preferences, memory cards,
+ * mod files and HD backgrounds (as PE_CONFIG_HOME would), and the working directory becomes the
+ * executable's folder so relative disc paths in the preferences resolve next to it. */
+static void Host_PortableMode(void) {
+    const char *config = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "PE_CONFIG_HOME");
+    const char *base = SDL_GetBasePath();
+    char path[4096];
+    SDL_PathInfo info;
+    if ((config && *config) || !base) return;
+    if (snprintf(path, sizeof(path), "%suserdata", base) >= (int)sizeof(path)) return;
+    if (!SDL_GetPathInfo(path, &info) || info.type != SDL_PATHTYPE_DIRECTORY) return;
+    SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "PE_CONFIG_HOME", path, true);
+#ifdef _WIN32
+    _chdir(base);
+#else
+    chdir(base);
+#endif
+}
+#include "welcome.h"
+#endif
+
 int main(int argc, char **argv) {
+    if (!Host_ConfigurePortable(&argc, argv)) return EXIT_FAILURE;
 #ifdef PE_PS5
     if (!Host_InitPaths()) return EXIT_FAILURE;
+#else
+    Host_PortableMode();
 #endif
     int mode;
     u32 token;
@@ -3960,24 +5226,69 @@ int main(int argc, char **argv) {
     int result = EXIT_FAILURE;
     int interactive = 1;
     int choose_discs = 0;
+    int game_argument = 0;
 
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+    if (argc >= 2 && !strcmp(argv[1], "--card")) return Host_CardCli(argc - 2, argv + 2);
+#endif
     const char *environment_headless = SDL_GetEnvironmentVariable(SDL_GetEnvironment(), "PSYZ_HEADLESS");
     if (environment_headless && *environment_headless) {
         interactive = 0;
     }
     for (int i = 1; i < argc; ++i) {
+#if defined(__ANDROID__) && !defined(NDEBUG)
+        if (!strcmp(argv[i], "--test-select-disc")) interactive = 0;
+#endif
         if (!strcmp(argv[i], "--headless") || !strcmp(argv[i], "--headless-gpu") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "--download-backgrounds") || !strcmp(argv[i], "--verify-backgrounds")) {
             interactive = 0;
         }
     }
+/* The Android launcher already imports discs and passes the selected CUE. */
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+    int setup_argument = 0;
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--setup")) setup_argument = 1;
+#ifdef __APPLE__
+    /* In a bundle SDL_GetBasePath() is Contents/Resources, not where the executable is. */
+    {
+        uint32_t size = sizeof(host_executable);
+        if (_NSGetExecutablePath(host_executable, &size) != 0) host_executable[0] = '\0';
+    }
+    if (!*host_executable)
+#endif
+    snprintf(host_executable, sizeof(host_executable), "%s%s", SDL_GetBasePath() ? SDL_GetBasePath() : "",
+             Welcome_FileName(argv[0]));
+    const int first_launch = interactive && Host_FirstLaunch();
+    if (interactive && (first_launch || setup_argument)) {
+        /* --setup: the current preferences fill the disc rows before the storage may change. */
+        if (!first_launch) Host_InitOptions(interactive);
+        if (!Host_Welcome(first_launch, first_launch ? NULL : host_options.discs)) return EXIT_SUCCESS;
+    }
+#endif
 
+#ifdef __ANDROID__
+    /* An APK has no terminal to collect the existing headless JSON stream.
+     * Keep it in app-private storage for autonomous diagnostic runs. */
+    if (!interactive) {
+        const char *directory = SDL_GetAndroidInternalStoragePath();
+        char log_path[4096];
+        int length = directory ? snprintf(log_path, sizeof(log_path), "%s/diagnostics.log", directory) : -1;
+        if (length < 0 || (size_t)length >= sizeof(log_path) || !freopen(log_path, "w", stdout))
+            return EXIT_FAILURE;
+        setvbuf(stdout, NULL, _IONBF, 0);
+        if (dup2(fileno(stdout), STDERR_FILENO) < 0) return EXIT_FAILURE;
+    }
+#endif
     CrashReport_Install(interactive, Host_DescribeCrash);
     CrashReport_SetSaveData(Host_DescribeSaveData);
     g_BootSceneStarted = Host_TakeRoomSnapshot;
+    g_BootTestSave = Host_TestSave;
 #ifdef PE_MODS
     CrashReport_SetMods(pe_mod_crash_describe);
 #endif
     Host_InitOptions(interactive);
+#if HOST_CARD_IMPORT_UI && !defined(__ANDROID__)
+    if (interactive) Mouse_SetTitleScreenHook(Host_CardTitleScreen);
+#endif
 #ifdef PE_PS5
     SDL_Log("[CPE NATIVE GPU launch] SDL_GPU/static RADV requested; normal display preferences; controls/audio/cheats/paths preserved; exclusive launch log");
 #endif
@@ -3993,18 +5304,48 @@ int main(int argc, char **argv) {
 #endif
 #endif
     if(argc==2 && (!strcmp(argv[1],"--download-backgrounds") || !strcmp(argv[1],"--verify-backgrounds")))return Host_HdCli(!strcmp(argv[1],"--verify-backgrounds"));
+#if defined(__ANDROID__) && !defined(NDEBUG)
+    /* Exercise the same JNI picker and original image validator without
+     * requiring a campaign playthrough. Debug APK only, no game-state writes. */
+    if (argc == 3 && !strcmp(argv[1], "--test-select-disc")) {
+        unsigned identity = (unsigned)atoi(argv[2]), found = 0;
+        if (identity != 1 && identity != 2) return EXIT_FAILURE;
+        if (!SDL_Init(SDL_INIT_VIDEO)) return EXIT_FAILURE;
+        char path[4096]; PeDisc image = {0};
+        int selected = Host_SelectImage(identity, path, sizeof(path));
+        if (selected > 0 && (!Host_OpenDisc(&image, path) ||
+            Asset_ValidatePeImage(&image, &found) || found != identity)) selected = -1;
+        printf("{\"event\":\"android_disc_selection\",\"requested\":%u,\"selected\":%d,\"identity\":%u}\n",
+               identity, selected, found);
+        pe_disc_close(&image);
+        SDL_Quit();
+        return selected == 1 ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
+#endif
     unsigned internal_resolution = host_options.scale;
     int resolution_argument = 0;
     int headless_argument = 0;
+#if defined(__ANDROID__) && !defined(NDEBUG)
+    int android_test_disc_dialogs = 0;
+#endif
     unsigned effect_arguments = 0;
 
     for (int arg = 1; arg < argc; ++arg) {
+#if defined(__ANDROID__) && !defined(NDEBUG)
+        if (!strcmp(argv[arg], "--test-android-disc-dialogs")) {
+            android_test_disc_dialogs = 1;
+            continue;
+        }
+#endif
         if (!strcmp(argv[arg], "--help")) {
             Host_PrintHelp(argv[0]);
             return EXIT_SUCCESS;
         }
         if (!strcmp(argv[arg], "--choose-discs")) {
             choose_discs = 1;
+#ifndef PE_PS5
+        } else if (!strcmp(argv[arg], "--setup")) {
+#endif
         } else if (!strcmp(argv[arg], "--headless") || !strcmp(argv[arg], "--headless-gpu")) {
             if (headless_argument++) {
                 fprintf(stderr, "Duplicate or conflicting headless mode\n");
@@ -4088,6 +5429,17 @@ int main(int argc, char **argv) {
             }
             g_BootHostCrashAt = (u32)tick;
             g_BootHostCrashAbort = abort_crash;
+        } else if (!strcmp(argv[arg], "--test-ignore-hit-reactions")) {
+            g_BattleTestIgnoreHitReactions = 1;
+        } else if (!strcmp(argv[arg], "--test-save-after")) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long tick = arg + 1 < argc ? strtoul(argv[++arg], &end, 10) : 0;
+            if (!tick || tick > INT_MAX || errno || *end || g_BootHostSaveAt) {
+                fprintf(stderr, "Invalid or duplicate test save VBlank\n");
+                return EXIT_FAILURE;
+            }
+            g_BootHostSaveAt = (u32)tick;
         } else if (!strcmp(argv[arg], "--dump-vram")) {
             if (arg + 1 >= argc || g_BootHostVramPath) {
                 fprintf(stderr, "Missing or duplicate capture path\n");
@@ -4126,6 +5478,13 @@ int main(int argc, char **argv) {
             if (paths[0] || arg+1>=argc || !(paths[0]=SDL_GetEnvironmentVariable(SDL_GetEnvironment(),argv[++arg])) || !*paths[0]) {
                 fprintf(stderr,"Missing image environment variable\n");return EXIT_FAILURE;
             }
+        } else if (!strcmp(argv[arg], "--game")) {
+            /* Disc 1 for this run, like --disc, but a saved Disc 2 is kept. */
+            if (game_argument++ || paths[0] || arg + 1 >= argc) {
+                fprintf(stderr, "Missing or duplicate image argument\n");
+                return EXIT_FAILURE;
+            }
+            paths[0] = argv[++arg];
         } else if (!strcmp(argv[arg], "--disc") || !strcmp(argv[arg], "--disc2")) {
             int slot = !strcmp(argv[arg], "--disc2");
             if (paths[slot] || arg + 1 >= argc) {
@@ -4154,6 +5513,13 @@ int main(int argc, char **argv) {
         if(!resolution_argument)internal_resolution=host_options.scale;}}
 #endif
     if (interactive) {
+#if !defined(PE_PS5) && !defined(__ANDROID__)
+        Host_WelcomeApplyDiscs();
+        host_setup_pending = setup_argument || first_launch;
+#endif
+        if (game_argument && !paths[1] && *host_options.discs[1]) {
+            paths[1] = host_options.discs[1];
+        }
         if (!paths[0] && !paths[1]) {
             for (unsigned i = 0; i < 2; ++i) {
                 if (*host_options.discs[i]) {
@@ -4169,7 +5535,7 @@ int main(int argc, char **argv) {
         }
     }
     if (!paths[0] && !paths[1]) {
-        fprintf(stderr, "Supply --disc or --disc2 with a USA CUE/BIN image\n");
+        fprintf(stderr, "Supply --disc or --disc2 with a USA CUE/BIN or CHD image\n");
         return EXIT_FAILURE;
     }
 
@@ -4232,6 +5598,7 @@ int main(int argc, char **argv) {
     }
 
 mount_images:
+    unsigned mounted_region = ~0u;
     for (unsigned slot = 0; slot < 2; ++slot) {
         if (!paths[slot]) {
             continue;
@@ -4244,9 +5611,14 @@ mount_images:
         int mounted = Asset_OpenPeImage();
         unsigned identity = g_PeImageMountFlags;
         if (mounted || (identity != 1 && identity != 2) || g_CdImageVolumes[identity - 1]) {
-            fprintf(stderr, "Invalid or duplicate USA disc image (status %d)\n", mounted);
+            fprintf(stderr, "Invalid or duplicate Parasite Eve disc image (status %d)\n", mounted);
             goto image_error;
         }
+        if (mounted_region != ~0u && mounted_region != g_GameRegion) {
+            fprintf(stderr, "Disc 1 and Disc 2 are from different releases (USA and Japanese)\n");
+            goto image_error;
+        }
+        mounted_region = g_GameRegion;
         g_CdImageVolumes[identity - 1] = &images[slot];
     }
     CdRom_BindImage(g_CdImageVolumes[0] ? g_CdImageVolumes[0] : g_CdImageVolumes[1], NULL);
@@ -4266,7 +5638,7 @@ image_error:
     SDL_ShowSimpleMessageBox(
         SDL_MESSAGEBOX_ERROR,
         "Parasite Eve",
-        "Cannot mount these images. Select the USA Disc 1 and Disc 2 CUE files together. Cancel to quit.",
+        "Cannot mount these images. Select Disc 1 and Disc 2 of the same release (USA or Japanese) together. Cancel to quit.",
         NULL
     );
     {
@@ -4306,6 +5678,16 @@ images_ready:;
             if(n>0&&(size_t)n<sizeof(host_options.user_file))Host_HdInit();
         }
     }
+#if defined(__ANDROID__) && !defined(NDEBUG)
+    if (android_test_disc_dialogs) {
+        /* Opt-in emulator testing: keep native game execution accelerated and
+         * its GPU hidden, but exercise the real missing-disc/card frontend. */
+        if (interactive || !g_BootHostVBlankLimit || !Host_InstallCardPaths(SDL_GetBasePath()))
+            goto shutdown;
+        host_images = images;
+        g_CdImageRequest = Host_RequestImage;
+    }
+#endif
     if (interactive) {
         host_images = images;
         g_CdImageRequest = Host_RequestImage;
@@ -4317,7 +5699,14 @@ images_ready:;
         Host_SaveOptions();
     }
 
+#ifdef __ANDROID__
+    if (interactive && !Host_AndroidTouchInit())
+        SDL_Log("Android touch controller unavailable: %s", SDL_GetError());
+#endif
     g_BootHostActive = 1;
+#ifdef PE_MODS
+    pe_mod_bind_native();
+#endif
     PE_HOOK(PE_HOOK_INIT, (&(PeHookInit){interactive, host_options.user_file}));
 #if PE_NATIVE_STATE_CPU_COMPONENTS
     Host_StateUiRegister();
@@ -4494,6 +5883,9 @@ shutdown:
     if (g_BootDisplayPlaybackActive) {
         BootDisplay_WaitForCdAndRestoreCallbacks();
     }
+#ifdef PE_MODS
+    pe_mods_shutdown_now();
+#endif
     Psyz_AudioDestroy();
     CdRom_BindImage(NULL, NULL);
     g_CdImageVolumes[0] = g_CdImageVolumes[1] = NULL;
@@ -4534,7 +5926,7 @@ unsigned CPE_StateHostReasonBits(void){
 #endif
 }
 const char *CPE_StateHostReasonText(unsigned bits){
-    if(bits&32768u)return "Add both USA disc images in System before checkpointing";
+    if(bits&32768u)return "Add both disc images in System before checkpointing";
     if(bits&16384u)return "HD character texture pack: waiting for a valid character texture index";
     if(bits&64u)return "Particle mode has not applied; reselect Extra particle geometry in Advanced";
     if(bits&1u)return "Headless mode cannot capture gameplay";

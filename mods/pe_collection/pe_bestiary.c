@@ -19,6 +19,11 @@
 #include "pe_translate.h"
 #include "pe_mod_menu.h"
 #include "pe_pages.h"
+#include "pe1/battle_status.h"
+#include "pe1/game_state.h"
+#include "pe1/psyq_gpu.h"
+#include "pe1/render_packets.h"
+#include "pe1/render_prim.h"
 
 #define PE_SCAN           7
 #define PE_ENEMY_SLOTS    7
@@ -37,6 +42,14 @@ static int s_maps;
 static PeBestiaryResolver s_resolver[PE_MAX_RESOLVERS];
 static int s_resolvers;
 static int s_event = -1;
+static int s_kill_popups = 1;
+enum { POPUP_FRAMES = 48, POPUP_GLYPHS = 5 };
+static struct {
+    int x, y, frames;
+    unsigned kills, goal;
+} s_popups[PE_ENEMY_SLOTS];
+static RenderPagedSpritePacket s_popup_glyphs[2][PE_ENEMY_SLOTS][POPUP_GLYPHS];
+void Draw_InitDrawModeSprtPacket(void *packet, int tpage);
 static uint32_t s_checkpoint_epoch=1;
 static void pe_checkpoint_changed(void){if(s_checkpoint_epoch<UINT32_MAX)++s_checkpoint_epoch;}
 
@@ -101,15 +114,21 @@ static int pe_resolve(int room, unsigned identity, const EnemyCombatant *enemy) 
     return -1;
 }
 
-static unsigned pe_state(int h) { return pe_valid(h) ? pe_profile_creature(s_creature[h]->key, NULL) : 0u; }
+static unsigned pe_state(int h) {
+    if(!pe_valid(h))return 0;
+    const PeProfileTransactionsApi*t=pe_service_get("profile_transactions",1);
+    return pe_profile_creature(s_creature[h]->key,NULL) | (t&&t->struct_size>=sizeof *t?t->pending("pe_collection/knowledge",s_creature[h]->key):0);
+}
 static unsigned pe_kills(int h) { unsigned k = 0; if (pe_valid(h)) (void)pe_profile_creature(s_creature[h]->key, &k); return k; }
 
 static void pe_unlock_why(int h, unsigned bits, const char *why) {
     const unsigned old = pe_state(h), now = (old | bits | PE_BESTIARY_MET) & 7u, gained = now & ~old;
     const PeCreatureInfo *c = pe_info(h);
     char msg[96];
-    if (!c || now == old) return;
-    pe_profile_set_creature(c->key, now, pe_kills(h));
+    if (!c) return;
+    unsigned committed=pe_profile_creature(c->key,NULL),earned=(committed|bits|PE_BESTIARY_MET)&7u;
+    if(earned!=committed)pe_profile_set_creature(c->key,earned,pe_kills(h));
+    if(now==old)return;
     snprintf(msg, sizeof msg, "Bestiary: %s%s%s%s", pe_l10n_ui(c->name), gained & PE_BESTIARY_WEAK ? " - weaknesses" : "",
              gained & PE_BESTIARY_LOOT ? " - loot" : "", gained == PE_BESTIARY_MET ? " - new entry" : "");
     pe_toast(msg);
@@ -122,21 +141,91 @@ static void pe_unlock_why(int h, unsigned bits, const char *why) {
 
 static void pe_unlock(int h, unsigned bits) { pe_unlock_why(h, bits, "mod"); }
 
-static void pe_kill(int h) {
+static void pe_show_kill(int slot, unsigned kills, unsigned goal) {
+    if (!s_kill_popups || slot < 0 || !goal || kills > goal) return;
+    for (const BattleEntity *actor = (const BattleEntity *)g_FieldActorListHead;
+         actor; actor = actor->next) {
+        if ((const void *)actor->core != &g_BattleEnemySlots[slot].combatant) continue;
+        if (!actor->renderObject.projected_target_x && !actor->renderObject.projected_target_y)
+            return;
+        s_popups[slot].x = actor->renderObject.projected_target_x;
+        const int y = actor->renderObject.projected_target_y - 40;
+        s_popups[slot].y = y < 16 ? 16 : y;
+        s_popups[slot].kills = kills;
+        s_popups[slot].goal = goal;
+        s_popups[slot].frames = POPUP_FRAMES;
+        return;
+    }
+}
+
+static int pe_clear_popups(void *ctx, void *user) {
+    (void)ctx;
+    (void)user;
+    memset(s_popups, 0, sizeof s_popups);
+    return 0;
+}
+
+static int pe_draw_popups(void *ctx, void *user) {
+    const unsigned buffer = (unsigned)g_ActiveDrawSlot;
+    (void)ctx;
+    (void)user;
+    if (!s_kill_popups) return pe_clear_popups(NULL, NULL);
+    if (buffer >= 2 || !D_800B0E38.ordering[buffer]) return 0;
+    const int page = GetTPage(0, 1, 0x100, 0x1e0);
+    const u16 clut = GetClut(0x130, 0x1f8);
+    for (int slot = 0; slot < PE_ENEMY_SLOTS; slot++) {
+        const int frames = s_popups[slot].frames;
+        if (!frames) continue;
+        s_popups[slot].frames--;
+        const unsigned kills = s_popups[slot].kills, goal = s_popups[slot].goal;
+        const int reached = kills == goal;
+        char label[POPUP_GLYPHS + 1];
+        const int length = snprintf(label, sizeof label, "%u/%u", kills, goal);
+        if (length <= 0 || length > POPUP_GLYPHS) continue;
+        const int y = s_popups[slot].y - (POPUP_FRAMES - frames) / 4;
+        const int x = s_popups[slot].x - length * 3;
+        const int light = frames < 12 ? frames * 10 : 120;
+        for (int i = 0; i < length; i++) {
+            RenderPagedSpritePacket *packet = &s_popup_glyphs[buffer][slot][i];
+            Draw_InitDrawModeSprtPacket(packet, page);
+            RenderSpritePacket *sprite = &packet->sprite;
+            sprite->clut = clut;
+            sprite->u = (label[i] == '/' ? 10 : label[i] - '0') * 8;
+            sprite->v = 0xe8;
+            sprite->width = 6;
+            sprite->height = 10;
+            sprite->x = x + i * 6;
+            sprite->y = y;
+            BATTLE_SET_SPRITE_COLOR(*sprite, light, reached ? light * 3 / 4 : light,
+                                   reached ? light / 5 : light);
+            AddPrim(D_800B0E38.ordering[buffer] + 4, packet);
+        }
+    }
+    return 0;
+}
+
+static void pe_kill(int h, int slot) {
     const PeCreatureInfo *c = pe_info(h);
     unsigned k = pe_kills(h) + 1u, bits = PE_BESTIARY_MET;
     if (!c) return;
-    pe_profile_set_creature(c->key, pe_state(h), k);
+    const unsigned known = pe_state(h);
+    const unsigned goal = c->boss ? (!(known & PE_BESTIARY_WEAK) ? 1 : 0) :
+        !(known & PE_BESTIARY_WEAK) ? PE_KILLS_WEAK :
+        !(known & PE_BESTIARY_LOOT) ? PE_KILLS_LOOT : 0;
+    pe_profile_set_creature(c->key, pe_profile_creature(c->key,NULL), k);
     if (c->boss) bits |= PE_BESTIARY_WEAK;                 /* defeated: its weaknesses are known */
     else {
         if (k >= PE_KILLS_WEAK) bits |= PE_BESTIARY_WEAK;
         if (k >= PE_KILLS_LOOT) bits |= PE_BESTIARY_LOOT;
     }
     pe_unlock_why(h, bits, "kill");
+    pe_show_kill(slot, k, goal);
 }
 
-/* ---- model forms (for the viewer) ---- */
+/* ---- model forms & optional codex notes (for the viewer) ---- */
 static PeModelSource s_model[PE_MAX_CREATURES][PE_BESTIARY_MAX_FORMS];
+static PeBestiaryNotes s_notes[PE_MAX_CREATURES];
+static uint8_t s_has_notes[PE_MAX_CREATURES];
 
 static int pe_set_model(int h, int form, const PeModelSource *src) {
     if (!pe_valid(h) || form < 0 || form >= PE_BESTIARY_MAX_FORMS || !src || src->kind == PE_MODEL_NONE ||
@@ -153,12 +242,27 @@ static int pe_model(int h, int form, PeModelSource *out) {
     return 1;
 }
 
+static int pe_set_notes(int h, const PeBestiaryNotes *notes) {
+    if (!pe_valid(h) || !notes) return 0;
+    pe_checkpoint_changed();
+    s_notes[h] = *notes;
+    s_has_notes[h] = 1;
+    return 1;
+}
+
+static const PeBestiaryNotes *pe_notes(int h) {
+    return (pe_valid(h) && s_has_notes[h]) ? &s_notes[h] : NULL;
+}
+
 const PeBestiaryApi g_pe_bestiary_api = {
     pe_add, pe_find, pe_info, pe_replace, pe_map, pe_add_resolver, pe_state, pe_kills, pe_unlock,
-    pe_set_model, pe_model,
+    pe_set_model, pe_model, pe_set_notes, pe_notes,
 };
 
 /* ---- kills and Scan ---- */
+/* tracking>=2 defers a scripted boss's defeat until the battle actually ends.
+ * It holds creature handle+2, so actor teardown cannot lose identity.
+ * The existing checkpoint record layout stays unchanged. */
 static struct { int tracking; uint8_t entity_id; uint16_t identity; int32_t hp; } s_slot[PE_ENEMY_SLOTS];
 
 static int pe_on_battle(void *ctx, void *user) {
@@ -172,7 +276,10 @@ static int pe_on_battle(void *ctx, void *user) {
         const uint8_t eid = core->lowAndEntityId.bytes.entityId;
         const int32_t hp = core->hpAlive;
         const uint16_t id = (uint16_t)core->field04.fieldId04;
-        if (!g_BattleEnemySlots[s].active) { s_slot[s].tracking = 0; continue; }
+        if (!g_BattleEnemySlots[s].active) {
+            if (s_slot[s].tracking < 2) s_slot[s].tracking = 0;
+            continue;
+        }
         if (!s_slot[s].tracking || s_slot[s].entity_id != eid) {
             s_slot[s].tracking = 1;
             s_slot[s].entity_id = eid;
@@ -180,9 +287,27 @@ static int pe_on_battle(void *ctx, void *user) {
             s_slot[s].identity = id;
             continue;
         }
+        if (s_slot[s].tracking >= 2) {
+            /* A scripted HP refill starts another boss phase. Its first
+             * threshold must not count as defeating the whole encounter. */
+            if (hp > s_slot[s].hp || core->hpAliveCap < 1000000) {
+                s_slot[s].tracking = 1;
+            }
+            s_slot[s].hp = hp;
+            continue;
+        }
         if (s_slot[s].hp > 0 && hp <= 0 && room > 0) {
             const int h = pe_resolve(room, s_slot[s].identity ? s_slot[s].identity : id, core);
-            if (h >= 0) pe_kill(h);
+            if (h >= 0) pe_kill(h, s);
+        } else if (s_slot[s].hp > 1000000 && hp <= 1000000 && room > 0) {
+            /* Original boss scripts offset HP by a million and end their
+             * fight themselves. The observer must not wait for HP zero. */
+            const int h = pe_resolve(room, s_slot[s].identity ? s_slot[s].identity : id, core);
+            if (pe_valid(h) && s_creature[h]->boss) {
+                s_slot[s].tracking = h + 2;
+                s_slot[s].hp = hp;
+                continue;
+            }
         }
         s_slot[s].hp = hp;
         if (id) s_slot[s].identity = id;
@@ -201,7 +326,25 @@ static int pe_on_spell(void *ctx, void *user) {
     return 0;
 }
 
-static void pe_field_tick(void) { if (!pe_in_battle()) memset(s_slot, 0, sizeof s_slot); }   /* each battle starts fresh */
+static void pe_field_tick(void) {
+    if (!pe_in_battle()) {
+        const BattleEntity *player = pe_player();
+        const Combatant *aya = player ? player->core : NULL;
+        if (pe_game_loaded() && aya && (s16)aya->curHP > 0) {
+            for (int s = 0; s < PE_ENEMY_SLOTS; ++s) {
+                const int h = s_slot[s].tracking - 2;
+                if (s_slot[s].tracking < 2 || !pe_valid(h)) continue;
+                /* Several attached hitboxes can resolve to the same boss. */
+                int seen = 0;
+                for (int j = 0; j < s; ++j)
+                    if (s_slot[j].tracking == s_slot[s].tracking) seen = 1;
+                if (!seen) pe_kill(h, -1);
+            }
+        }
+        memset(s_slot, 0, sizeof s_slot);
+        pe_clear_popups(NULL, NULL);
+    }
+}
 
 /* ---- F1 pages ---- */
 static const char *s_sections[PE_MAX_SECTIONS + 1];
@@ -269,7 +412,13 @@ static const char *pe_elems(uint8_t bits, char *buf, unsigned size) {
 static void pe_info_row(char *out, unsigned size) {
     const int h = pe_current();
     const PeCreatureInfo *c = pe_info(h);
+    const PeBestiaryNotes *n = pe_notes(h);
     if (!c) { snprintf(out, size, "-"); return; }
+    if (n) {
+        if (pe_state(h) & PE_BESTIARY_MET) snprintf(out, size, "%s", n->header ? n->header : c->name);
+        else snprintf(out, size, "Not observed yet  (%s)", c->section ? c->section : "");
+        return;
+    }
     if (pe_state(h) & PE_BESTIARY_MET)
         snprintf(out, size, "HP %u  Def %u  %s  kills %u", c->hp, c->defense, c->section ? c->section : "", pe_kills(h));
     else snprintf(out, size, "Not met yet  (%s)", c->section ? c->section : "");
@@ -278,8 +427,13 @@ static void pe_info_row(char *out, unsigned size) {
 static void pe_elements_row(char *out, unsigned size) {
     const int h = pe_current();
     const PeCreatureInfo *c = pe_info(h);
+    const PeBestiaryNotes *n = pe_notes(h);
     char weak[48], strong[48];
     if (!c) { snprintf(out, size, "-"); return; }
+    if (n) {
+        snprintf(out, size, "%s", (pe_state(h) & PE_BESTIARY_MET) && n->tell ? n->tell : "-");
+        return;
+    }
     if (pe_state(h) & PE_BESTIARY_WEAK)
         snprintf(out, size, "Weak: %s  Strong: %s", pe_elems(c->weak, weak, sizeof weak), pe_elems(c->strong, strong, sizeof strong));
     else snprintf(out, size, "Scan, %s or %u Junk", c->boss ? pe_l10n_ui("defeat") : pe_l10n_ui("5 kills"), c->price_weak);
@@ -288,7 +442,9 @@ static void pe_elements_row(char *out, unsigned size) {
 static void pe_drop_row(char *out, unsigned size) {
     const int h = pe_current();
     const PeCreatureInfo *c = pe_info(h);
+    const PeBestiaryNotes *n = pe_notes(h);
     if (!c) snprintf(out, size, "-");
+    else if (n) snprintf(out, size, "%s", (pe_state(h) & PE_BESTIARY_MET) && n->behavior ? n->behavior : "-");
     else if (pe_state(h) & PE_BESTIARY_LOOT) snprintf(out, size, "%s", c->drop ? c->drop : pe_l10n_ui("nothing"));
     else snprintf(out, size, "%s%u Junk", c->boss ? "" : "15 kills or ", c->price_loot);
 }
@@ -296,6 +452,11 @@ static void pe_drop_row(char *out, unsigned size) {
 static void pe_steal_row(char *out, unsigned size) {
     const int h = pe_current();
     const PeCreatureInfo *c = pe_info(h);
+    const PeBestiaryNotes *n = pe_notes(h);
+    if (n) {
+        snprintf(out, size, "%s", (pe_state(h) & PE_BESTIARY_MET) && n->counterplay ? n->counterplay : "-");
+        return;
+    }
     snprintf(out, size, "%s", c && (pe_state(h) & PE_BESTIARY_LOOT) ? (c->steal ? c->steal : pe_l10n_ui("nothing")) : "-");
 }
 
@@ -304,7 +465,7 @@ unsigned pe_bestiary_next_price(int h, unsigned *bit) {
     const unsigned s = pe_state(h);
     const PeCreatureInfo *c = pe_info(h);
     *bit = 0;
-    if (!c) return 0;
+    if (!c || pe_notes(h)) return 0;
     if (!(s & PE_BESTIARY_WEAK)) { *bit = PE_BESTIARY_WEAK; return c->price_weak; }
     if (!(s & PE_BESTIARY_LOOT)) { *bit = PE_BESTIARY_LOOT; return c->price_loot; }
     return 0;
@@ -318,6 +479,13 @@ int pe_bestiary_buy(int h) {
     price = pe_bestiary_next_price(h, &bit);
     if (!bit) { pe_col_say("Already complete"); return 0; }
     if (!pe_col_junk_ready(msg, sizeof msg)) { pe_col_say(msg); return 0; }
+    const PeProfileTransactionsApi*t=pe_service_get("profile_transactions",1);
+    if(t&&t->struct_size>=sizeof *t){
+        if(!t->buy("pe_collection/knowledge",s_creature[h]->key,bit,price)){
+            pe_col_say("Cannot buy information now; no Junk spent");return 0;
+        }
+        pe_col_say("Information available; save the game to keep this purchase");return 1;
+    }
     if (!pe_col_spend(price)) {
         snprintf(msg, sizeof msg, pe_l10n_ui("Need %u Junk (have %u)"), price, pe_col_junk());
         pe_col_say(msg);
@@ -425,7 +593,7 @@ static void pe_test_kill(void) {
     const int h = pe_test();
     char msg[80];
     if (h < 0) return;
-    pe_kill(h);                                            /* the real kill path: 5 and 15 unlock */
+    pe_kill(h, -1);                                        /* the real kill path: 5 and 15 unlock */
     pe_profile_save();
     snprintf(msg, sizeof msg, "%s: %u kills", s_creature[h]->name, pe_kills(h));
     pe_col_say(msg);
@@ -459,6 +627,9 @@ static void pe_clear_new(void) { pe_all_seen(1); }
 static void pe_make_new(void) { pe_all_seen(0); }
 void pe_bestiary_register(const char *mod_id) {
     s_event = pe_event_id("bestiary.unlock");
+    pe_menu_register_toggle(PE_PAGE_BESTIARY, "Kill progress popups",
+        "Show kills toward the next Bestiary unlock above defeated enemies.",
+        &s_kill_popups, NULL);
     pe_menu_register_action(PE_PAGE_DEBUG_COLLECTION, "Unlock all Bestiary",
         "Testing: reveal every registered creature, weakness and loot entry. Keep kill counts.", pe_unlock_all);
     pe_menu_register_action(PE_PAGE_DEBUG_COLLECTION, "Reset Bestiary",
@@ -492,6 +663,11 @@ void pe_bestiary_register(const char *mod_id) {
     pe_menu_register_info(PE_PAGE_BESTIARY, "Result", "What the last action did.", pe_result);
     pe_menu_register_tick(pe_field_tick);
     pe_hook_add(PE_HOOK_BATTLE_UPDATE, pe_on_battle, NULL, PE_PRIORITY_LATE, mod_id);
+    pe_hook_add(PE_HOOK_BATTLE_HUD, pe_draw_popups, NULL, PE_PRIORITY_LATE, mod_id);
+    pe_hook_add(PE_HOOK_SCENE_START, pe_clear_popups, NULL, PE_PRIORITY_NORMAL, mod_id);
+    /* A script can release its actor before the next battle update. Observe
+     * completed damage while the original model and stat identity still exist. */
+    pe_hook_add(PE_HOOK_ENEMY_HIT_END, pe_on_battle, NULL, PE_PRIORITY_LATE, mod_id);
     pe_hook_add(PE_HOOK_SPELL, pe_on_spell, NULL, PE_PRIORITY_NORMAL, mod_id);
 }
 
@@ -500,6 +676,6 @@ void pe_bestiary_register(const char *mod_id) {
 int pe_bestiary_checkpoint_walk(const unsigned char*in,unsigned char*out,int apply){
 if(s_checkpoint_epoch==UINT32_MAX)return 0;if(apply&&(!in||!pe_bestiary_checkpoint_walk(in,0,0)))return 0;
 PeCheckpointWire w={in,out,0,apply,1};PE_CK_U(w,s_checkpoint_epoch,1,UINT32_MAX-1,1);PE_CK_S(w,s_creatures,0,PE_MAX_CREATURES,1);PE_CK_S(w,s_maps,0,PE_MAX_MAPPINGS,1);PE_CK_S(w,s_resolvers,0,PE_MAX_RESOLVERS,1);PE_CK_S(w,s_event,-1,INT_MAX,1);
-for(unsigned i=0;i<PE_ENEMY_SLOTS;i++){PE_CK_S(w,s_slot[i].tracking,0,1,0);PE_CK_U(w,s_slot[i].entity_id,0,255,0);PE_CK_U(w,s_slot[i].identity,0,65535,0);PE_CK_S(w,s_slot[i].hp,INT_MIN,INT_MAX,0);}return w.ok&&w.at==132;
+for(unsigned i=0;i<PE_ENEMY_SLOTS;i++){PE_CK_S(w,s_slot[i].tracking,0,PE_MAX_CREATURES+1,0);PE_CK_U(w,s_slot[i].entity_id,0,255,0);PE_CK_U(w,s_slot[i].identity,0,65535,0);PE_CK_S(w,s_slot[i].hp,INT_MIN,INT_MAX,0);}if(apply&&w.ok)pe_clear_popups(NULL,NULL);return w.ok&&w.at==132;
 }
 #endif

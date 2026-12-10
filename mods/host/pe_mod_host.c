@@ -13,18 +13,33 @@
 #endif
 
 #include "pe_game.h"
+#include "pe_chrysler_save.h"
 #include "pe_main_menu.h"
 #include "pe_mod_host.h"
 #include "pe_mod_menu.h"
 #include "pe_pages.h"
 #include "pe_present.h"
+#include "pe_preview_graphics.h"
+#include "pe_registry.h"
 #include "pe_save.h"
+#include "pe_save_dispatch.h"
+#include "pe_recovery_snapshot.h"
+#include "pe_extension_store.h"
+#include "pe_inventory_api.h"
+#include "pe_api_native.h"
+#include "pe_shop_api.h"
+#include "pe_profile_transactions.h"
+#include "pe_economy_policy.h"
+void pe_debug_control_install(void);   /* pe_debug_control.c */
 
 #define PE_INV_CMD_START_NEW_GAME 1117   /* the EX Game's start (Inv_DispatchCommand) */
 
 extern const PeMod *const g_pe_mods[]; /* generated: pe_mod_list.c */
 
-enum { PE_MAX_HANDLERS = 256, PE_MAX_EVENTS = 64, PE_MAX_SERVICES = 32, PE_MAX_MODS = 32 };
+enum { PE_MAX_HANDLERS = 512, PE_MAX_EVENTS = 64, PE_MAX_SERVICES = 32, PE_MAX_MODS = 32 };
+/* Every mod of the build, filled when the mods start. Code a hook can reach reads this, not
+ * g_pe_mods: naming that table links every mod into whatever calls a hook. */
+static const PeMod *s_mods[PE_MAX_MODS];
 
 typedef struct {
     int id, priority, order;
@@ -32,6 +47,7 @@ typedef struct {
     void *user;
     const char *mod_id;
     int active;      /* its mod is active (set when the mods have started) */
+    int beside;      /* keeps running while another mod runs alone (pe_hook_add_beside) */
 } PeHandler;
 
 typedef struct {
@@ -50,6 +66,7 @@ static int s_service_count;
 static const PeMod *s_running[PE_MAX_MODS];
 static int s_running_count;
 static int s_started, s_interactive;
+static int s_dispatch_depth, s_dispatch_ids[8];
 static char s_prefs_dir[1024];
 static FILE *s_log;
 
@@ -105,6 +122,18 @@ void pe_log(const char *tag, const char *fmt, ...) {
 }
 
 int pe_mod_interactive(void) { return s_interactive; }
+static int pe_manage_requested(int i, unsigned visiting);
+static int s_manage_count;
+int pe_mod_requested(const char *mod_id) {
+    for (int i = 0; mod_id && i < s_manage_count; i++)
+        if (!strcmp(s_mods[i]->id, mod_id)) return pe_manage_requested(i, 0);
+    return 0;
+}
+
+static int s_save_committed_event = -1;
+static void pe_announce_save_committed(const char *path) {
+    if (s_save_committed_event >= 0) pe_event_emit(s_save_committed_event, (void *)path);
+}
 
 /* ---- what mod code is running, for crash reports ----
  * Each call into a mod (start, shutdown, a hook or event handler, a per-frame tick, an F1 row)
@@ -128,8 +157,9 @@ void pe_mod_call_end(void) {
 
 /* ---- hooks and events ---- */
 
-int pe_hook_add(int id, PeHookFn fn, void *user, int priority, const char *mod_id) {
+static int pe_hook_insert(int id, PeHookFn fn, void *user, int priority, const char *mod_id, int beside) {
     int i;
+    if (s_dispatch_depth || pe_reg_callback_active()) return -1; /* registration is structural: never change an in-flight table */
     if (!fn || id < 0 || id >= PE_HOOK_COUNT + s_event_count || s_handler_count >= PE_MAX_HANDLERS)
         return -1;
     /* Keep the table sorted by (id, priority, registration order). */
@@ -138,15 +168,24 @@ int pe_hook_add(int id, PeHookFn fn, void *user, int priority, const char *mod_i
         if (prev->id < id || (prev->id == id && prev->priority <= priority)) break;
         s_handlers[i] = *prev;
     }
-    s_handlers[i] = (PeHandler){id, priority, s_handler_order++, fn, user, mod_id, 1};
+    s_handlers[i] = (PeHandler){id, priority, s_handler_order++, fn, user, mod_id, 1, beside};
     s_handler_count++;
     return 0;
+}
+
+int pe_hook_add(int id, PeHookFn fn, void *user, int priority, const char *mod_id) {
+    return pe_hook_insert(id, fn, user, priority, mod_id, 0);
+}
+
+int pe_hook_add_beside(int id, PeHookFn fn, void *user, int priority, const char *mod_id) {
+    return pe_hook_insert(id, fn, user, priority, mod_id, 1);
 }
 
 int pe_hook_dispatch(int id, void *ctx);
 
 int pe_event_id(const char *name) {
     int i;
+    if(pe_reg_callback_active())return -1;
     for (i = 0; i < s_event_count; i++)
         if (strcmp(s_events[i], name) == 0) return PE_HOOK_COUNT + i;
     if (s_event_count >= PE_MAX_EVENTS) return -1;
@@ -161,6 +200,7 @@ int pe_event_emit(int id, void *ctx) {
 /* ---- services ---- */
 
 int pe_service_publish(const char *name, int version, const void *api, const char *mod_id) {
+    if(pe_reg_callback_active())return -1;
     if (pe_service_get(name, version) || s_service_count >= PE_MAX_SERVICES) return -1;
     s_services[s_service_count++] = (PeService){name, version, api, mod_id};
     pe_mod_log(mod_id, "service %s v%d", name, version);
@@ -172,7 +212,7 @@ const void *pe_service_get(const char *name, int version) {
     int i;
     for (i = 0; i < s_service_count; i++)
         if (s_services[i].version == version && strcmp(s_services[i].name, name) == 0)
-            return pe_mod_active(s_services[i].mod_id) ? s_services[i].api : NULL;
+            return pe_mod_active(s_services[i].mod_id) && pe_save_owner_available(s_services[i].mod_id) && pe_extension_owner_available(s_services[i].mod_id) ? s_services[i].api : NULL;
     return NULL;
 }
 
@@ -184,6 +224,14 @@ const void *pe_service_get(const char *name, int version) {
 static const char *s_inited_ids[PE_MAX_MODS];
 static int s_inited_count;
 static const char *s_current_mod;          /* the mod whose init is running */
+static const char *s_alone_mod;            /* asked to run alone (pe_mod_run_alone) */
+static int s_mod_state[PE_MAX_MODS], s_mod_count;
+
+int pe_mod_run_alone(void) {
+    if (!s_current_mod || (s_alone_mod && strcmp(s_alone_mod, s_current_mod) != 0)) return -1;
+    s_alone_mod = s_current_mod;
+    return 0;
+}
 
 int pe_mod_is_running(const char *mod_id) {
     int i;
@@ -195,12 +243,13 @@ int pe_mod_is_running(const char *mod_id) {
 
 const char *pe_mod_current(void) { return s_current_mod; }
 
-/* The host's own (NULL, "host", "menu") are always active; a mod while it is starting too. */
+/* The host's own (NULL, "host", "menu") are always active; a mod while it is starting too. A mod
+ * whose init failed is still one of the mods, so it isn't active either. */
 int pe_mod_active(const char *mod_id) {
     int i;
     if (!mod_id || !s_started) return 1;
-    for (i = 0; i < s_inited_count; i++)
-        if (strcmp(s_inited_ids[i], mod_id) == 0) return pe_mod_is_running(mod_id);
+    for (i = 0; i < s_mod_count; i++)
+        if (strcmp(s_mods[i]->id, mod_id) == 0) return pe_mod_is_running(mod_id);
     return 1;
 }
 
@@ -248,15 +297,21 @@ static int s_all_on;
 static int s_mod_on[PE_MAX_MODS];
 static char s_mod_note[PE_MAX_MODS][192];
 static char s_all_note[192];
-static int s_manage_count, s_manage_ready, s_boot_all;
+static int s_manage_ready, s_boot_all;
 static int s_boot_mod_on[PE_MAX_MODS], s_boot_state[PE_MAX_MODS];
-enum { PE_MOD_RUNNING, PE_MOD_OFF, PE_MOD_NEEDS, PE_MOD_FAILED, PE_MOD_ALL_OFF };
+enum { PE_MOD_RUNNING, PE_MOD_OFF, PE_MOD_NEEDS, PE_MOD_FAILED, PE_MOD_ALL_OFF, PE_MOD_ALONE };
+/* Language packs and the font are the mods All mods doesn't hold back: a player who picks a
+ * language or a font gets it with every gameplay mod still off. Their own Manage mods rows turn
+ * them off, and with no language picked, or the Original font, the game's text stays as it is. */
+static int pe_mod_needs_master(const PeMod *mod) {
+    return strcmp(mod->id, "pe_lang") != 0 && strcmp(mod->id, "pe_fonts") != 0;
+}
 static int pe_manage_requested(int i, unsigned visiting) {
     const char *const *req; int j;
-    if(!s_all_on || !s_mod_on[i] || (visiting & (1u << i)))return 0;
+    if((!s_all_on && pe_mod_needs_master(s_mods[i])) || !s_mod_on[i] || (visiting & (1u << i)))return 0;
     visiting |= 1u << i;
-    for(req=g_pe_mods[i]->requires;req && *req;req++) {
-        for(j=0;j<s_manage_count;j++)if(!strcmp(*req,g_pe_mods[j]->id))break;
+    for(req=s_mods[i]->requires;req && *req;req++) {
+        for(j=0;j<s_manage_count;j++)if(!strcmp(*req,s_mods[j]->id))break;
         if(j==s_manage_count || !pe_manage_requested(j,visiting))return 0;
     }
     return 1;
@@ -264,7 +319,7 @@ static int pe_manage_requested(int i, unsigned visiting) {
 void pe_mod_manage_refresh(void) {
     static int logged_all=-1,logged_mods[PE_MAX_MODS];
     static unsigned log_budget=64;
-    static const char *const now[]={"running","Off","dependency blocked","failed to start","Off (master was Off)"};
+    static const char *const now[]={"running","Off","dependency blocked","failed to start","Off (master was Off)","Off (another mod runs alone)"};
     int i,pending=0,changed;
     if(!s_manage_ready)return;
     changed=logged_all!=s_all_on;
@@ -276,13 +331,13 @@ void pe_mod_manage_refresh(void) {
     snprintf(s_all_note,sizeof(s_all_note),"Master now: %s. Next launch: %s. %s",s_boot_all?"On":"Off",s_all_on?"On":"Off",pending?"Restart game to apply.":"No pending change.");
     for(i=0;i<s_manage_count;i++) {
         int requested=pe_manage_requested(i,0);
-        snprintf(s_mod_note[i],sizeof(s_mod_note[i]),"%s %s. Now: %s. Next launch: %s. %s",g_pe_mods[i]->id,g_pe_mods[i]->version,now[s_boot_state[i]],requested?"enabled":(!s_all_on?"master Off":(!s_mod_on[i]?"Off":"dependency blocked")),pending?"Restart game to apply.":"Startup activation; settings do not hot-start mods.");
+        snprintf(s_mod_note[i],sizeof(s_mod_note[i]),"%s %s. Now: %s. Next launch: %s. %s",s_mods[i]->id,s_mods[i]->version,now[s_boot_state[i]],requested?"enabled":(!s_all_on&&pe_mod_needs_master(s_mods[i])?"master Off":(!s_mod_on[i]?"Off":"dependency blocked")),pending?"Restart game to apply.":"Startup activation; settings do not hot-start mods.");
     }
 #ifdef PE_PS5_PLUGINS
     if(changed && log_budget) {
         --log_budget;
         SDL_Log("[PS5 mods] master_now=%d master_next_launch=%d restart_required=%d activation=startup-only prefs=pe_mods.ini",s_boot_all,s_all_on,pending);
-        for(i=0;i<s_manage_count;i++)SDL_Log("[PS5 mods] id=%s startup_state=%d requested_toggle=%d next_dependencies_enabled=%d",g_pe_mods[i]->id,s_boot_state[i],s_mod_on[i],pe_manage_requested(i,0));
+        for(i=0;i<s_manage_count;i++)SDL_Log("[PS5 mods] id=%s startup_state=%d requested_toggle=%d next_dependencies_enabled=%d",s_mods[i]->id,s_boot_state[i],s_mod_on[i],pe_manage_requested(i,0));
     }
 #else
     (void)changed;(void)log_budget;
@@ -302,12 +357,13 @@ static void pe_manage_register(int mod_count) {
     s_manage_count=mod_count;
     pe_menu_register_toggle(0, "All mods", s_all_note, &s_all_on, NULL);
     for (i = 0; i < mod_count; i++) {
-        s_mod_on[i] = 1;
+        /* Randomizer requires an explicit opt-in while it is being worked on. */
+        s_mod_on[i] = strcmp(s_mods[i]->id, "pe_randomizer") != 0;
 #ifdef PE_PS5_PLUGINS
         /* Balance changes require an explicit per-mod choice on PS5. */
-        if (!strcmp(g_pe_mods[i]->id, "pe_rebalance")) s_mod_on[i] = 0;
+        if (!strcmp(s_mods[i]->id, "pe_rebalance")) s_mod_on[i] = 0;
 #endif
-        pe_menu_register_toggle(0, g_pe_mods[i]->name, s_mod_note[i], &s_mod_on[i], NULL);
+        pe_menu_register_toggle(0, s_mods[i]->name, s_mod_note[i], &s_mod_on[i], NULL);
     }
     pe_menu_begin(0);
 }
@@ -319,18 +375,69 @@ static void pe_manage_notes(int mod_count, const int *state) {
     s_manage_ready=1;pe_mod_manage_refresh();
 }
 
-static void pe_start_mods(void) {
-    int mod_count = 0, tried[PE_MAX_MODS] = {0}, state[PE_MAX_MODS] = {0}, progress = 1, i;
 
-    while (g_pe_mods[mod_count] && mod_count < PE_MAX_MODS) mod_count++;
+/* Stood aside only for a mod that runs alone: its beside hooks go on. A mod off in Manage mods stays off. */
+static int pe_mod_aside(const char *mod_id) {
+    int i;
+    for (i = 0; i < s_mod_count; i++)
+        if (strcmp(s_mods[i]->id, mod_id) == 0) return s_mod_state[i] == PE_MOD_ALONE;
+    return 0;
+}
+
+static void pe_handlers_refresh(void) {
+    int i;
+    for (i = 0; i < s_handler_count; i++) {
+        PeHandler *h = &s_handlers[i];
+        h->active = pe_mod_active(h->mod_id) || (h->beside && h->mod_id && pe_mod_aside(h->mod_id));
+    }
+}
+
+/* The mod that runs alone keeps running; every other running one goes back to inactive. */
+static void pe_alone_apply(void) {
+    int i;
+    for (i = 0; i < s_mod_count; i++)
+        if (s_mod_state[i] == PE_MOD_RUNNING && strcmp(s_mods[i]->id, s_alone_mod) != 0) {
+            s_mod_state[i] = PE_MOD_ALONE;
+            pe_mod_log(s_mods[i]->id, "inactive (%s runs alone): pages only", s_alone_mod);
+        }
+    s_running_count = 0;
+    for (i = 0; i < s_mod_count; i++)
+        if (strcmp(s_mods[i]->id, s_alone_mod) == 0) s_running[s_running_count++] = s_mods[i];
+}
+
+/* A running session turns alone: a save asked for it, before any record of that save went back.
+ * Each other mod gets its shutdown, which takes back what it changed in the game. */
+int pe_mod_stand_alone(const char *mod_id) {
+    int i;
+    if (!s_started || !mod_id || !pe_mod_is_running(mod_id) || s_alone_mod) return 0;
+    for (i = s_running_count - 1; i >= 0; i--) {
+        const PeMod *mod = s_running[i];
+        if (!mod->shutdown || strcmp(mod->id, mod_id) == 0) continue;
+        pe_mod_call_begin(mod->id, "shutdown", NULL);
+        mod->shutdown();
+        pe_mod_call_end();
+    }
+    s_alone_mod = mod_id;
+    pe_alone_apply();
+    pe_handlers_refresh();
+    pe_manage_notes(s_mod_count, s_mod_state);
+    pe_mod_log(mod_id, "runs alone from here on: a save asked for it");
+    return 1;
+}
+
+static void pe_start_mods(void) {
+    int mod_count = 0, tried[PE_MAX_MODS] = {0}, *state = s_mod_state, progress = 1, i;
+
+    while (g_pe_mods[mod_count] && mod_count < PE_MAX_MODS) { s_mods[mod_count] = g_pe_mods[mod_count]; mod_count++; }
+    s_mod_count = mod_count;
     pe_manage_register(mod_count);
-    if (!s_all_on) pe_mod_log(NULL, "All mods off (Manage mods): pages browsable, the game plays as the original");
+    if (!s_all_on) pe_mod_log(NULL, "All mods off (Manage mods): pages browsable, the game plays as the original (a picked language or font aside)");
     /* Init every mod once the mods it needs have, in that order; active only if on and every mod
      * it needs is active. */
     while (progress) {
         progress = 0;
         for (i = 0; i < mod_count; i++) {
-            const PeMod *mod = g_pe_mods[i];
+            const PeMod *mod = s_mods[i];
             int ok;
             if (tried[i] || !pe_requires_inited(mod)) continue;
             tried[i] = progress = 1;
@@ -341,12 +448,11 @@ static void pe_start_mods(void) {
             s_current_mod = NULL;
             if (!ok) { state[i] = PE_MOD_FAILED; pe_mod_log(mod->id, "init failed, mod off"); continue; }
             s_inited_ids[s_inited_count++] = mod->id;
-            if (!s_all_on) state[i] = PE_MOD_ALL_OFF;
+            if (!s_all_on && pe_mod_needs_master(mod)) state[i] = PE_MOD_ALL_OFF;
             else if (!s_mod_on[i]) state[i] = PE_MOD_OFF;
             else if (!pe_requires_met(mod)) state[i] = PE_MOD_NEEDS;
             else {
                 s_running[s_running_count++] = mod;
-                pe_mod_log(mod->id, "started %s %s", mod->name, mod->version);
                 continue;
             }
             pe_mod_log(mod->id, "inactive (%s): pages only", state[i] == PE_MOD_NEEDS ? "a mod it needs is off" : "off");
@@ -355,8 +461,14 @@ static void pe_start_mods(void) {
     for (i = 0; i < mod_count; i++)
         if (!tried[i]) {
             state[i] = PE_MOD_NEEDS;
-            pe_mod_log(g_pe_mods[i]->id, "missing a required mod, mod off");
+            pe_mod_log(s_mods[i]->id, "missing a required mod, mod off");
         }
+    /* A running mod that asked to run alone: every other one goes back to inactive (inits only
+     * register, so nothing of theirs has touched the game yet). */
+    if (s_alone_mod && pe_mod_is_running(s_alone_mod)) pe_alone_apply();
+    for (i = 0; i < s_running_count; i++)
+        pe_mod_log(s_running[i]->id, "started %s %s", s_running[i]->name, s_running[i]->version);
+    pe_registry_seal();          /* every mod has started: the definitions they declared are judged now */
     pe_manage_notes(mod_count, state);
     atexit(pe_shutdown_mods);
 }
@@ -389,20 +501,43 @@ static void pe_host_start(const PeHookInit *init) {
 #endif
     pe_mod_log(NULL, "mod host started (mod API %d, %s)", PE_MOD_API_VERSION, s_interactive ? "interactive" : "headless");
     pe_menu_load_settings();
+    /* The Wardrobe left the Collection (November 2026): a player who turned the Collection off
+     * keeps the Wardrobe off too. */
+    pe_menu_alias_setting(PE_MENU_MANAGE "/PE Enhancements: wardrobe", PE_MENU_MANAGE "/PE Enhancements: collection");
+    /* The battle rewards left the economy mod (bridge findings D10): the same for them. */
+    pe_menu_alias_setting(PE_MENU_MANAGE "/PE Enhancements: battle rewards", PE_MENU_MANAGE "/PE Enhancements: economy");
+    pe_menu_alias_setting(PE_MENU_MANAGE "/PE Enhancements: Mod Catalog", PE_MENU_MANAGE "/PE Enhancements: economy");
+    pe_menu_alias_setting(PE_MENU_MANAGE "/PE Enhancements: shops", PE_MENU_MANAGE "/PE Enhancements: economy");
     pe_pages_describe();
+    pe_registry_reset(); /* bind registry affinity before any provider initialization */
+    pe_extension_install();
+    pe_chrysler_save_install();
+    pe_inventory_api_install();
+    pe_shop_api_install();
+    pe_profile_transactions_install();
+    pe_service_publish("profile_transactions",1,&g_pe_profile_transactions_api,NULL);
+    pe_service_publish("content_registry",1,&g_pe_content_registry_api,NULL);
+    pe_service_publish("inventory_actions",1,&g_pe_inventory_actions_api,NULL);
+    pe_service_publish("equipment_effects",1,&g_pe_equipment_effects_api,NULL);
+    extern const PeEquipmentGuardApi g_pe_equipment_guard_api;
+    pe_service_publish("equipment_guard",1,&g_pe_equipment_guard_api,NULL);
+    pe_service_publish("catalog_entries",1,&g_pe_catalog_entries_api,NULL);
+    pe_service_publish("economy_shop",1,&g_pe_economy_shop_api,NULL);
+    pe_service_publish("economy_policy",1,&g_pe_economy_policy_api,NULL);
+    s_save_committed_event = pe_event_id(PE_EVENT_SAVE_COMMITTED);
+    pe_save_committed_listener = pe_announce_save_committed;
     pe_start_mods();
     if (s_all_on) {                              /* off: nothing but F1 touches the game */
         pe_main_menu_init();
         pe_equip_sync_init();
         pe_present_install();
+        pe_preview_gpu_install();
     }
     pe_save_install();                           /* always: a save made with mods off keeps their data too */
+    pe_debug_control_install();                  /* only with PE_DEBUG_CONTROL set: test scripts */
     if (s_interactive) pe_panel_install();
     s_started = 1;
-    {                                            /* inactive mods' handlers stay registered, skipped */
-        int i;
-        for (i = 0; i < s_handler_count; i++) s_handlers[i].active = pe_mod_active(s_handlers[i].mod_id);
-    }
+    pe_handlers_refresh();                       /* inactive mods' handlers stay registered, skipped */
 }
 
 int pe_host_init(const PeHookInit *init) {
@@ -424,25 +559,90 @@ int pe_host_init(const PeHookInit *init) {
 static const char *pe_hook_name(int id) {
     static const char *const names[PE_HOOK_COUNT] = {
         [PE_HOOK_INIT] = "init",
-        [PE_HOOK_TEXT_GLYPH] = "text glyph",
         [PE_HOOK_SCENE_START] = "scene start",
         [PE_HOOK_FRAME] = "frame",
+        [PE_HOOK_BATTLE_UPDATE] = "battle update",
+        [PE_HOOK_ENEMY_HIT] = "enemy hit",
+        [PE_HOOK_SPELL] = "spell",
         [PE_HOOK_HELP_TEXT] = "help text",
+        [PE_HOOK_BATTLE_REWARDS] = "battle rewards",
         [PE_HOOK_INV_COMMAND] = "inventory command",
         [PE_HOOK_ITEM_ADD] = "item add",
+        [PE_HOOK_STEAL] = "steal",
         [PE_HOOK_SAVE_WRITE] = "save write",
         [PE_HOOK_SAVE_READ] = "save read",
         [PE_HOOK_ITEM_COUNT] = "item count",
+        [PE_HOOK_SLOT_ROW] = "slot row",
+        [PE_HOOK_TOOL_TRANSFER] = "tool transfer",
         [PE_HOOK_PAD_READ] = "pad read",
         [PE_HOOK_LIST_ROWS] = "list rows",
         [PE_HOOK_MAIN_MENU_ACTION] = "main menu action",
         [PE_HOOK_SCRIPT_RANDOM] = "script random",
+        [PE_HOOK_PLAYER_MOVE] = "player move",
+        [PE_HOOK_PAD_MAP] = "pad map",
+        [PE_HOOK_ACTOR_STEP] = "actor step",
+        [PE_HOOK_ITEM_USE] = "item use",
+        [PE_HOOK_TEXT_LOOKUP] = "text lookup",
         [PE_HOOK_INVENTORY_SORTED] = "inventory sorted",
+        [PE_HOOK_INVENTORY_HEADER] = "inventory header",
+        [PE_HOOK_EQUIP_EFFECT] = "equip effect",
+        [PE_HOOK_TEXTBOXES] = "textboxes",
+        [PE_HOOK_ITEM_ACTIONS] = "item actions",
         [PE_HOOK_MAIN_MENU_ICON] = "main menu icon",
+        [PE_HOOK_ENEMY_HIT_END] = "enemy hit end",
+        [PE_HOOK_PLAYER_BANK] = "player bank",
+        [PE_HOOK_INVENTORY_ROW] = "inventory row",
+        [PE_HOOK_POWER_AVAILABLE] = "power available",
+        [PE_HOOK_POWER_COST] = "power cost",
+        [PE_HOOK_PLAYER_ROWS] = "player rows",
+        [PE_HOOK_PLAYER_TEXTURES] = "player textures",
+        [PE_HOOK_FRAME_DRAWN] = "frame drawn",
+        [PE_HOOK_NEW_GAME] = "new game",
+        [PE_HOOK_TEXT_PAGE] = "text page",
+        [PE_HOOK_TIM_UPLOAD] = "tim upload",
+        [PE_HOOK_TEXT_GLYPH] = "text glyph",
         [PE_HOOK_ITEM_REMOVE] = "item remove",
         [PE_HOOK_INVENTORY_REBUILD] = "inventory rebuild",
         [PE_HOOK_STORAGE_TRANSFER] = "storage transfer",
         [PE_HOOK_SLOT_DRAWN] = "slot drawn",
+        [PE_HOOK_HP_LOSS] = "hp loss",
+        [PE_HOOK_EQUIPMENT_GUARD] = "equipment guard",
+        [PE_HOOK_TITLE_FRAME] = "title frame",
+        [PE_HOOK_TEXT_STRETCH] = "text stretch",
+        [PE_HOOK_TEXT_LETTER] = "text letter",
+        [PE_HOOK_TEXT_SCRIPT] = "text script",
+        [PE_HOOK_DISC_READ] = "disc read",
+        [PE_HOOK_AT_CHARGE] = "at charge",
+        [PE_HOOK_PLAYER_ACTION_END] = "player action end",
+        [PE_HOOK_PLAYER_ACTION] = "player action",
+        [PE_HOOK_BATTLE_HUD] = "battle hud",
+        [PE_HOOK_ENEMY_DAMAGE] = "enemy damage",
+        [PE_HOOK_TARGET_PREVIEW] = "target preview",
+        [PE_HOOK_PE_RECOVERY] = "pe recovery",
+        [PE_HOOK_ACTION_MODE] = "action mode",
+        [PE_HOOK_PLAYER_ACTION_CANCEL] = "player action cancel",
+        [PE_HOOK_ENEMY_EFFECT] = "enemy effect",
+        [PE_HOOK_SPELL_DONE] = "spell done",
+        [PE_HOOK_STEAL_RESULT] = "steal result",
+        [PE_HOOK_AUTO_MEDICINE] = "auto medicine",
+        [PE_HOOK_ACTOR_RENDER] = "actor render",
+        [PE_HOOK_FIELD_BACKGROUND] = "field background",
+        [PE_HOOK_FIELD_FOREGROUND] = "field foreground",
+        [PE_HOOK_FIELD_CAMERA] = "field camera",
+        [PE_HOOK_FIELD_MOVE] = "field movement",
+        [PE_HOOK_ITEM_ACTIONS_READY] = "item actions ready",
+        [PE_HOOK_ITEM_ACTION_ROW] = "item action row",
+        [PE_HOOK_QUICK_SEND_STACK] = "quick send stack",
+        [PE_HOOK_MIRROR_MODEL] = "mirror model",
+        [PE_HOOK_ENEMY_FIELD] = "enemy field",
+        [PE_HOOK_ENEMY_POWER] = "enemy power",
+        [PE_HOOK_FIELD_WEAPON_DRAW] = "field weapon draw",
+        [PE_HOOK_CUTSCENE_WEAPON_POSE] = "cutscene weapon pose",
+        [PE_HOOK_FIELD_WEAPON_POSE] = "field weapon pose",
+        [PE_HOOK_EQUIP_ROW] = "equip row",
+        [PE_HOOK_EX_POST_RESET] = "ex post reset",
+        [PE_HOOK_MOVE_RESOLVED] = "move resolved",
+        [PE_HOOK_ENEMY_AI_DECISION] = "enemy ai decision",
     };
     if (id >= 0 && id < PE_HOOK_COUNT) return names[id] ? names[id] : "?";
     return id - PE_HOOK_COUNT < s_event_count ? s_events[id - PE_HOOK_COUNT] : "?";
@@ -451,26 +651,68 @@ static const char *pe_hook_name(int id) {
 int pe_hook_dispatch(int id, void *ctx) {
     int i, handled = 0;
     if (!s_started) return 0;
+    if(pe_reg_callback_active())return -1;
+    if (s_dispatch_depth == (int)(sizeof s_dispatch_ids / sizeof s_dispatch_ids[0])) return -1;
+    for (i = 0; i < s_dispatch_depth; ++i) if (s_dispatch_ids[i] == id) return -1;
+    s_dispatch_ids[s_dispatch_depth++] = id;
+    if (id == PE_HOOK_FRAME && pe_free_field()) {
+        const PeApiNative *native = pe_api_native();
+        if(native->inventory && native->bag_limit) {
+            short *lists[3] = {native->inventory->slots, native->inventory->storage, native->inventory->specialStorage};
+            int limit = native->bag_limit();
+            unsigned sizes[3] = {limit < 0 ? 0u : limit > 50 ? 50u : (unsigned)limit, 100, 82};
+            pe_extension_refill_stacks(lists, sizes);
+            if (!pe_mod_is_running("pe_stacks")) pe_save_refill_legacy_stacks(lists, sizes);
+        }
+    }
+    if (id == PE_HOOK_SAVE_WRITE && ctx) {
+        if (pe_chrysler_save_capture() < 0) {
+            --s_dispatch_depth;
+            pe_toast("Cannot save Chrysler floor data; previous save kept");
+            return -1;
+        }
+        int result = pe_save_begin_write();
+        if (result < 0) { --s_dispatch_depth; pe_save_report_refusal(result); return result; }
+    }
     /* The mods' saved records go back before any mod's own load handler sees the save. */
-    if (id == PE_HOOK_SAVE_READ && ctx) pe_save_on_read((const uint8_t *)ctx);
+    if (id == PE_HOOK_SAVE_READ && ctx) {
+        const char *alone = pe_save_wants_alone((const uint8_t *)ctx);
+        if (alone) pe_mod_stand_alone(alone);    /* first: the other mods' records load as off */
+        pe_save_on_read((const uint8_t *)ctx);
+        pe_extension_apply_load();
+        pe_chrysler_save_restore();
+        pe_inventory_api_loaded(); pe_shop_api_loaded(); pe_economy_policy_reset();
+        pe_profile_transactions_loaded();
+    }
     /* A new game: every record resets, and nothing carries over, before any mod hears of it. */
-    if (id == PE_HOOK_NEW_GAME) pe_save_new_game();
+    if (id == PE_HOOK_NEW_GAME) { pe_save_new_game(); pe_extension_new_game(); pe_chrysler_save_restore(); pe_shop_api_loaded(); pe_economy_policy_reset(); }
     for (i = 0; i < s_handler_count; i++) {
         int result;
         if (s_handlers[i].id < id) continue;
         if (s_handlers[i].id > id) break;
         if (!s_handlers[i].active) continue;
+        if (id != PE_HOOK_NEW_GAME && (!pe_save_owner_available(s_handlers[i].mod_id) ||
+            !pe_extension_owner_available(s_handlers[i].mod_id))) continue;
         pe_mod_call_begin(s_handlers[i].mod_id, id < PE_HOOK_COUNT ? "hook" : "event", pe_hook_name(id));
         result = s_handlers[i].fn(ctx, s_handlers[i].user);
         pe_mod_call_end();
         if (result) handled = 1;
     }
     /* After every mod's own save handler: the records go into the save. */
-    if (id == PE_HOOK_SAVE_WRITE && ctx) pe_save_on_write((uint8_t *)ctx);
+    if (id == PE_HOOK_SAVE_WRITE && ctx) {
+        pe_inventory_api_before_save();
+        if (pe_extension_stage() < 0) {
+            pe_save_abort_write(); --s_dispatch_depth;
+            pe_toast("Cannot save mod extension data; previous save kept"); return -1;
+        }
+        int result = pe_save_finish_write((uint8_t *)ctx);
+        if (result < 0) { pe_extension_cancel(); --s_dispatch_depth; pe_save_report_refusal(result); return result; }
+    }
     /* The EX Game starts with this script command; the title's New Game sends PE_HOOK_NEW_GAME
      * itself. Mods hear both the one way. */
     if (!handled && id == PE_HOOK_INV_COMMAND && ctx && ((const PeHookInvCommand *)ctx)->command == PE_INV_CMD_START_NEW_GAME)
         pe_hook_dispatch(PE_HOOK_NEW_GAME, &(PeHookNewGame){PE_NEW_GAME_EX});
+    --s_dispatch_depth;
     return handled;
 }
 
@@ -481,8 +723,7 @@ int pe_hook_dispatch(int id, void *ctx) {
  * may be half changed. */
 int pe_mod_snapshot_save_tail(unsigned char *block) {
     if (s_call_depth) return -1;
-    pe_save_crash_tail(block);
-    return 0;
+    return pe_save_try_crash_tail(block);
 }
 
 /* ---- crash report Mods section (runs inside the crash handler: reads only) ---- */
@@ -490,8 +731,8 @@ int pe_mod_snapshot_save_tail(unsigned char *block) {
 static const char *pe_mod_label(const char *mod_id) {
     int i;
     if (!mod_id || !strcmp(mod_id, "host") || !strcmp(mod_id, "menu")) return "the mod host";
-    for (i = 0; g_pe_mods[i] && i < PE_MAX_MODS; i++)
-        if (!strcmp(g_pe_mods[i]->id, mod_id)) return g_pe_mods[i]->name;
+    for (i = 0; s_mods[i] && i < PE_MAX_MODS; i++)
+        if (!strcmp(s_mods[i]->id, mod_id)) return s_mods[i]->name;
     return mod_id;
 }
 
@@ -505,9 +746,9 @@ void pe_mod_crash_describe(char *out, size_t size, int on_game_thread) {
     } while (0)
 
     PE_OUT("Mod API %d, mod host %s, All mods %s\r\n", PE_MOD_API_VERSION, s_started ? "started" : "not started yet",
-           s_all_on ? "on" : "off (mods did not touch the game)");
-    for (i = 0; g_pe_mods[i] && i < PE_MAX_MODS; i++)
-        PE_OUT("  %s: %s\r\n", g_pe_mods[i]->name, s_mod_note[i][0] ? s_mod_note[i] : g_pe_mods[i]->id);
+           s_all_on ? "on" : s_running_count ? "off (only Language packs and Font ran)" : "off (mods did not touch the game)");
+    for (i = 0; s_mods[i] && i < PE_MAX_MODS; i++)
+        PE_OUT("  %s: %s\r\n", s_mods[i]->name, s_mod_note[i][0] ? s_mod_note[i] : s_mods[i]->id);
 
     if (!depth) {
         PE_OUT("Mod code running at the crash: none.%s\r\n",
@@ -559,6 +800,11 @@ void pe_mod_crash_describe(char *out, size_t size, int on_game_thread) {
 #undef PE_OUT
 }
 
+int pe_mod_snapshot_recovery(const unsigned char*native,unsigned size,PeModRecoverySnapshot*out){
+    if(s_call_depth||s_dispatch_depth||!s_started||pe_reg_callback_active())return -1;
+    return pe_recovery_snapshot_capture(native,size,out);
+}
+
 #if PE_NATIVE_STATE_CPU_COMPONENTS
 #include <stdint.h>
 #include "pe_state_mod_contract.h"
@@ -589,7 +835,7 @@ static char s_state_blocker_text[128];
 int pe_mod_state_options(uint32_t out[4]){s_state_blocker=0;s_state_blocker_mod=0;
 #define STATE_DENY(reason) do{s_state_blocker=(reason);return 0;}while(0)
  if(!out||!s_started)STATE_DENY(1);if(s_call_depth||s_current_mod)STATE_DENY(2);if(!pe_mod_state_panel_closed())STATE_DENY(3);if(!pe_save_state_idle())STATE_DENY(4);
- for(int i=0;i<s_manage_count;i++){const char *id=g_pe_mods[i]->id;if(strcmp(id,"pe_assists")&&strcmp(id,"pe_qol")&&strcmp(id,"pe_rebalance")&&strcmp(id,"pe_economy")&&strcmp(id,"pe_collection"))STATE_DENY(5);}
+ for(int i=0;i<s_manage_count;i++){const char *id=s_mods[i]->id;if(strcmp(id,"pe_assists")&&strcmp(id,"pe_qol")&&strcmp(id,"pe_rebalance")&&strcmp(id,"pe_economy")&&strcmp(id,"pe_collection"))STATE_DENY(5);}
  for(int i=0;i<s_handler_count;i++)if(s_handlers[i].active&&s_handlers[i].mod_id){const char *id=s_handlers[i].mod_id;if(strcmp(id,"host")&&strcmp(id,"menu")&&strcmp(id,"present")&&strcmp(id,"pe_assists")
 #if PE_NATIVE_STATE_QOL
  &&strcmp(id,"pe_qol")
@@ -705,5 +951,9 @@ void pe_mod_state_after_restore(void){/* Pure derived-cache reset on both target
 int pe_mod_master_active_now(void){return s_boot_all;}
 int pe_mod_master_requested(void){return s_all_on;}
 void pe_mod_master_toggle_next_launch(void){if(!s_manage_ready)return;s_all_on=!s_all_on;pe_mod_manage_refresh();pe_menu_save_settings();}
-int pe_mod_request_assists_only(void){if(!s_manage_ready)return 0;int found=0;for(int i=0;i<s_manage_count;i++)if(!strcmp(g_pe_mods[i]->id,"pe_assists"))found=1;if(!found)return 0;for(int i=0;i<s_manage_count;i++)s_mod_on[i]=!strcmp(g_pe_mods[i]->id,"pe_assists");s_all_on=1;pe_mod_manage_refresh();pe_menu_save_settings();return 1;}
+int pe_mod_request_assists_only(void){if(!s_manage_ready)return 0;int found=0;for(int i=0;i<s_manage_count;i++)if(!strcmp(s_mods[i]->id,"pe_assists"))found=1;if(!found)return 0;for(int i=0;i<s_manage_count;i++)s_mod_on[i]=!strcmp(s_mods[i]->id,"pe_assists");s_all_on=1;pe_mod_manage_refresh();pe_menu_save_settings();return 1;}
 #endif
+
+int pe_mod_data_available(const char *owner) {
+    return pe_mod_active(owner)&&pe_save_owner_available(owner)&&pe_extension_owner_available(owner);
+}
