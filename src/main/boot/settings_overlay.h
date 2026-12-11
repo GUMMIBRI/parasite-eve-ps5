@@ -39,7 +39,7 @@ enum {
 #ifdef PE_PS5_GPU_NATIVE
     OVERLAY_PAGE_GRAPHICS=0,OVERLAY_PAGE_MODS=1,OVERLAY_PAGE_CHEATS=2,OVERLAY_PAGE_STATES=3,
     OVERLAY_PAGE_AUDIO=4,OVERLAY_PAGE_CONTROLS=5,OVERLAY_PAGE_DISCS=6,OVERLAY_PAGE_COUNT=7,
-    OVERLAY_ACTION_ROWS=3,
+    OVERLAY_ACTION_ROWS=4,
 #else
     OVERLAY_PAGE_GRAPHICS = 0,
     OVERLAY_PAGE_CONTROLS = 1,
@@ -124,6 +124,7 @@ typedef struct HostOverlayState {
     int open;
 #ifdef PE_PS5_GPU_NATIVE
     int installer;
+    int return_title_confirm;
 #endif
     int page;
     int row;
@@ -502,6 +503,12 @@ static int Host_ClampControlsScroll(int scroll) {
 /* Scrolls Controls by the minimum amount needed to keep a selected binding
  * or field-threshold row in view. Mouse hover never calls this. */
 static void Host_EnsureControlsRowVisible(HostOverlayState *state) {
+#ifdef PE_PS5_GPU_NATIVE
+    if (state->row != Host_SettingsPureRowCount(state->page) + 2 && state->return_title_confirm) {
+        state->return_title_confirm = 0;
+        state->status = NULL;
+    }
+#endif
     if(state->page!=OVERLAY_PAGE_CONTROLS){
         int capacity=Host_SettingsVisibleSettingCount(state->page);
         int maximum=Host_SettingsPureRowCount(state->page)-capacity;if(maximum<0)maximum=0;
@@ -1377,14 +1384,14 @@ static void PaintRows(const Painter *p) {
             }
         } else {
 #ifdef PE_PS5_GPU_NATIVE
-            int quit = row == pureCount + 2;
+            int quit = row == pureCount + OVERLAY_ACTION_ROWS - 1;
 #else
             int quit = row == pureCount + 1;
 #endif
 
             DrawText(p->surface, OverlayLabelX() * s, baseline, 17.0f * s,
 #ifdef PE_PS5_GPU_NATIVE
-                     quit ? "Quit game" : row==pureCount+1 ? "Back" : "Resume game",quit?kDanger:label,
+                     quit ? "Exit game" : row == pureCount + 2 ? "Return to title" : row == pureCount + 1 ? "Back" : "Resume game",quit?kDanger:label,
 #else
                      quit ? "Quit game" : "Resume game", quit ? WithAlpha(kLookRed, selected ? 1.0f : 0.85f) : label,
 #endif
@@ -1454,7 +1461,9 @@ static const char *OverlayRowHelp(const HostOverlayState *state) {
     if(state->row<customCount&&(state->page==OVERLAY_PAGE_MODS||state->page==OVERLAY_PAGE_CHEATS||state->page==OVERLAY_PAGE_STATES||(state->page==OVERLAY_PAGE_DISCS&&state->row>=3)))return Host_ModernRowHelp(state->page,state->row);
     if(state->row==customCount)return "Resume the game with your current settings.";
     if(state->row==customCount+1)return state->page==OVERLAY_PAGE_AUDIO?"Return to Experience; your picture choices are kept.":(state->page==OVERLAY_PAGE_MODS||state->page==OVERLAY_PAGE_CHEATS)?"Return to the parent page, or resume from a category root. Choices are kept.":"Back to the game; current choices are kept, like Circle.";
-    if(state->row==customCount+2)return "Quit the game. Save normal progress before leaving.";
+    if (state->row == customCount + 2)
+        return state->status ? state->status : "Return to title after confirmation. Unsaved progress is lost.";
+    if (state->row == customCount + 3) return "Exit to the PS5 launcher. Save normal progress before leaving.";
 #endif
 #ifdef PE_PS5_GPU_NATIVE
     if(state->page==OVERLAY_PAGE_MODS&&state->row==5)

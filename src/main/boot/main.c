@@ -766,6 +766,14 @@ static int Host_ModernAction(int page,int row,int direction,int activate);
 static void Host_OpenSettingsTab(int page);
 static int Host_NativePickMissingDisc(unsigned identity);
 static void Host_CharacterPackAction(int choose);
+static int host_title_request;
+
+int CPE_HostTakeTitleRequest(void) {
+    int requested = host_title_request;
+    host_title_request = 0;
+    return requested;
+}
+
 static int host_requested_settings_page=-1,host_last_settings_page;
 static int host_registry_open_pending,host_registry_open_scope;
 static char host_registry_open_path[96];
@@ -2200,6 +2208,7 @@ static void Host_SwitchSettingsPage(HostOverlayState *state, int nextPage) {
     int normalized = (nextPage % OVERLAY_PAGE_COUNT + OVERLAY_PAGE_COUNT) % OVERLAY_PAGE_COUNT;
     if (state->page != normalized) {
 #ifdef PE_PS5_GPU_NATIVE
+        state->return_title_confirm = 0;
         state->page_rows[state->page]=state->row;state->page_scrolls[state->page]=state->scroll;
         state->page=normalized;state->row=state->page_rows[normalized];state->scroll=state->page_scrolls[normalized];
         if(state->row>=Host_SettingsTotalRowCount(normalized))state->row=0;
@@ -2562,6 +2571,22 @@ static void Host_ApplySettingsAction(
                 if(state->row==pureCount+1&&Host_SettingsBack(state))return;
 #endif
                 state->open = 0;
+#ifdef PE_PS5_GPU_NATIVE
+            } else if (state->row == pureCount + 2) {
+                if (g_SceneDispatchCur != g_SceneDispatchToken ||
+                    (unsigned)g_SceneDispatchCur == 0xA9400048u ||
+                    (g_GameStateFlagsWord & 0x4200) || g_BootDisplayPlaybackActive) {
+                    state->return_title_confirm = 0;
+                    state->status = "Return to title is available during normal gameplay, after movies and transitions.";
+                } else if (!state->return_title_confirm) {
+                    state->return_title_confirm = 1;
+                    state->status = "Unsaved progress will be lost. Press X again to return to title. Circle cancels.";
+                } else {
+                    host_title_request = 1;
+                    state->open = 0;
+                }
+                state->dirty = 1;
+#endif
             } else {
                 state->quit = 1;
                 state->open = 0;

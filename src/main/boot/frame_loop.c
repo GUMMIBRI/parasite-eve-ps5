@@ -213,8 +213,12 @@ int Boot_RunFrame(void)
             VSync(2);
             }
 
-            if (!(g_GameStateFlagsWord & 0x4200) &&
-                (g_FieldPadBits & 0x0F000006u) == 0x0F000006u) {
+            int return_title = (g_FieldPadBits & 0x0F000006u) == 0x0F000006u;
+#ifdef PE_PS5_GPU_NATIVE
+            extern int CPE_HostTakeTitleRequest(void);
+            if (CPE_HostTakeTitleRequest()) return_title = 1;
+#endif
+            if (!(g_GameStateFlagsWord & 0x4200) && return_title) {
                 Boot_Shutdown();
             }
             if (!(state->flags & 0x100)) {
