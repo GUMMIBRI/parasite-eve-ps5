@@ -117,21 +117,21 @@ static int pe_field_unarmed_context(void) {
 }
 
 static int pe_field_context(void) {
+    if (s_mode != PE_FIELD_WEAPON_EQUIPPED || g_GameRegion != PE_REGION_USA ||
+        !pe_field_base_context()) return 0;
     const PeCostumesApi *costumes = pe_service_get("costumes", 1);
-    const ItemDataRecord *weapon = pe_equipped(0);
-    return s_mode == PE_FIELD_WEAPON_EQUIPPED && g_GameRegion == PE_REGION_USA &&
-        pe_field_base_context() && (!costumes || !costumes->worn()) && pe_field_bank(weapon);
+    return (!costumes || !costumes->worn()) && pe_field_bank(pe_equipped(0));
 }
 
 static int pe_opera_context(void) {
+    if (!s_cutscene_enabled || g_GameRegion != PE_REGION_USA ||
+        (unsigned)g_SceneDispatchToken != OPERA_MAP || g_GameState.current_story_day != 1 ||
+        !pe_game_loaded() || (g_GameStateFlags & 2) || g_GameState.scene_init_subphase ||
+        !g_PlayerEntity || !g_PlayerEntity->render_object.header ||
+        g_PlayerEntity->render_object.header->part_count != 31) return 0;
     const PeCostumesApi *costumes = pe_service_get("costumes", 1);
     const ItemDataRecord *weapon = pe_equipped(0);
-    return s_cutscene_enabled && g_GameRegion == PE_REGION_USA &&
-        (unsigned)g_SceneDispatchToken == OPERA_MAP && g_GameState.current_story_day == 1 &&
-        pe_game_loaded() && !(g_GameStateFlags & 2) && !g_GameState.scene_init_subphase &&
-        g_PlayerEntity && g_PlayerEntity->render_object.header &&
-        g_PlayerEntity->render_object.header->part_count == 31 &&
-        (!costumes || !costumes->worn()) && weapon &&
+    return (!costumes || !costumes->worn()) && weapon &&
         (weapon->itemId == ITEM_M16A1 || weapon->itemId == ITEM_M16A2);
 }
 
