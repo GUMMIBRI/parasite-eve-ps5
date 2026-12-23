@@ -19,6 +19,77 @@ typedef struct MemcardBackground {
  * Step every image node, restore the background under the area the nodes
  * cover now or covered last frame, then let each node draw itself into it.
  */
+#ifdef PE_PS5
+/* Original small serif lettering. Rows are drawn into the title's RGB24
+ * dirty rectangle after the cursor, with an independent contrast keyline. */
+static const struct TitleGlyph { char c; unsigned char bits[11]; } titleFace[] = {
+    {'E',{127,49,48,50,62,50,48,48,48,49,127}},
+    {'X',{119,34,54,20,28,8,28,20,54,34,119}},
+    {'G',{30,51,97,96,96,111,99,99,99,51,30}},
+    {'N',{103,98,114,114,90,90,78,78,70,70,114}},
+    {'C',{30,51,97,96,96,96,96,96,97,51,30}},
+    {'T',{127,89,24,24,24,24,24,24,24,24,60}},
+    {'a',{0,0,0,60,102,6,62,102,102,102,59}},
+    {'e',{0,0,0,60,102,102,126,96,96,98,60}},
+    {'m',{0,0,0,118,107,107,107,107,107,107,107}},
+    {'w',{0,0,0,119,99,107,107,107,107,62,54}},
+    {'o',{0,0,0,60,102,102,102,102,102,102,60}},
+    {'n',{0,0,0,92,102,102,102,102,102,102,103}},
+    {'t',{0,16,48,124,48,48,48,48,48,50,28}},
+    {'i',{24,24,0,56,24,24,24,24,24,24,60}},
+    {'u',{0,0,0,102,102,102,102,102,102,102,59}},
+    {'r',{0,0,0,110,51,48,48,48,48,48,120}},
+    {'l',{56,24,24,24,24,24,24,24,24,24,60}},
+};
+
+static int TitleAdvance(char c) {
+    return c == ' ' ? 5 : (c == 'i' || c == 'l') ? 6 : 8;
+}
+
+static int TitleLabel(const MemcardImageNode *node, u8 *dst, int pitch) {
+    static const char *const labels[] = {"New Game","Continue","Tutorial","EX Game"};
+    if (node->kind < 3 || node->kind > 6 || node->height < 15 ||
+        (node->kind == 6 && node->targetY != 84)) return 0;
+    const char *text = labels[node->kind - 3];
+    int width = 0;
+    for (const char *p = text; *p; ++p) width += TitleAdvance(*p);
+    if (width + 2 > node->width || pitch < node->width * 3) return 0;
+    if (node->intensity <= 0) return 1;
+    unsigned char mask[13][66] = {{0}};
+    int x = 1;
+    for (; *text; x += TitleAdvance(*text++)) {
+        for (unsigned g = 0; g < sizeof titleFace / sizeof titleFace[0]; ++g) {
+            if (titleFace[g].c != *text) continue;
+            for (int y = 0; y < 11; ++y)
+                for (int i = 0; i < 7; ++i)
+                    if (titleFace[g].bits[y] & (64 >> i)) {
+                        int px = x + i - (TitleAdvance(*text) == 6);
+                        for (int j = y; j <= y+2; ++j)
+                            for (int k = px-1; k <= px+1; ++k)
+                                if (!mask[j][k]) mask[j][k] = 1;
+                        mask[y+1][px] = 2;
+                    }
+            break;
+        }
+    }
+    const int fade = node->intensity > 256 ? 256 : node->intensity;
+    dst += ((node->height - 13) / 2) * pitch + ((node->width - width - 2) / 2) * 3;
+    for (int y = 0; y < 13; ++y) {
+        for (int i = 0; i < width+2; ++i) {
+            int coverage = mask[y][i];
+            if (!coverage) continue;
+            int alpha = coverage == 2 ? fade : fade * 7 / 8;
+            for (int c = 0; c < 3; ++c) {
+                u8 *p = dst + y*pitch + 3*i + c;
+                int ink = coverage == 2 ? 255 - 4*c : 8 + 5*c;
+                *p = (*p * (256-alpha) + ink * alpha + 128) >> 8;
+            }
+        }
+    }
+    return 1;
+}
+#endif
+
 void MenuCard_RedrawImageNodes(void) {
     MemcardImageNode *node;
     MemcardScreenBuffer *screen;
@@ -112,6 +183,11 @@ void MenuCard_RedrawImageNodes(void) {
             if (draw != 0) {
                 offset = area.w * (node->y - area.y) + (node->x - area.x);
                 skip = area.w - node->width;
+#ifdef PE_PS5
+                if (g_GameRegion == PE_REGION_USA &&
+                    TitleLabel(node, g_MemcardCurrentScreen->overlayImage + (offset * 3 / 4) * 4, area.w * 3))
+                    continue;
+#endif
                 draw(node, g_MemcardCurrentScreen->overlayImage + (offset * 3 / 4) * 4, skip * 3 / 4,
                      area.w * 3 / 4);
             }
