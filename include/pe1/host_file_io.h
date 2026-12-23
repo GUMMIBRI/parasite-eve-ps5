@@ -113,7 +113,9 @@ static inline int pe_profile_replace(const char *a, const char *b) {
 /* Some POSIX libcs hide fileno in strict C11 unless the including program
  * selected feature macros before its first system header. Its POSIX prototype
  * is stable; do not change the caller's global feature selection here. */
+#ifndef fileno
 extern int fileno(FILE *stream);
+#endif
 static inline FILE *pe_file_open(const char *p, const char *mode) { return fopen(p, mode); }
 static inline int pe_file_remove(const char *p) { return remove(p); }
 static inline int pe_file_mkdir(const char *p) { return mkdir(p, 0755); }

@@ -6222,7 +6222,7 @@
     },
     {
       "path": "include/pe1/host_file_io.h",
-      "sha256": "41b126f209dcf2e02817944bebb0ee2d2f5ed2bad2d1e4db104a4a4307558ed4"
+      "sha256": "a163144a1ac2a8b26f4ad339cd4ea4880f40dde559bcc8f6900199644a7ee965"
     },
     {
       "path": "mods/pe_wardrobe/pe_skin_transaction.h",
