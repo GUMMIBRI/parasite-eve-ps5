@@ -4,12 +4,13 @@
  * before the mods start, and each row picks up its saved value when it
  * registers; it is written when the panel closes. Lines for rows that no
  * longer exist are kept, so turning a mod off never loses its settings. */
+#include "pe_file_io.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <SDL3/SDL.h>
 
-#include "pe_mod_host.h"
+#include "pe_mod_core.h"
 #include "pe_mod_menu.h"
 
 enum { PE_MAX_ROWS = 512, PE_MAX_TICKS = 64, PE_MAX_SAVED = 1024 };
@@ -44,7 +45,7 @@ static PeSaved *pe_saved_find(const char *key) {
 void pe_menu_load_settings(void) {
     char path[1100], line[256];
     FILE *f;
-    if (pe_mod_path(path, sizeof(path), "pe_mods.ini") != 0 || !(f = fopen(path, "r"))) return;
+    if (pe_mod_path(path, sizeof(path), "pe_mods.ini") != 0 || !(f = pe_file_open(path, "r"))) return;
     while (fgets(line, sizeof(line), f) && s_saved_count < PE_MAX_SAVED) {
         char *eq = strrchr(line, '=');
         if (!eq || line[0] == '#') continue;
@@ -396,7 +397,8 @@ static int pe_menu_tick(void *ctx, void *user) {
 
 int pe_menu_register_tick(PeMenuPerFrame fn) {
     if (!fn || s_tick_count >= PE_MAX_TICKS) return -1;
-    if (s_tick_count == 0) pe_hook_add(PE_HOOK_FRAME, pe_menu_tick, NULL, PE_PRIORITY_NORMAL, "menu");
+    if (s_tick_count == 0 && pe_mod_backend()->frame_hook >= 0)
+        pe_hook_add(pe_mod_backend()->frame_hook, pe_menu_tick, NULL, PE_PRIORITY_NORMAL, "menu");
     s_tick_mod[s_tick_count] = pe_mod_current();
     s_ticks[s_tick_count++] = fn;
     return 0;

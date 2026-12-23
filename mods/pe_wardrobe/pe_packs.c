@@ -1,3 +1,4 @@
+#include "../host/pe_file_io.h"
 #if defined(PE_PS5_GPU_NATIVE) && PE_PS5_GPU_NATIVE
 /* Desktop ZIP packs are optional providers. The native build keeps profile keys
  * and built-in costumes; it does not acquire desktop download/ZIP dependencies. */
@@ -55,7 +56,7 @@ int pe_pack_has(const char *ref,const char *name) {(void)ref;(void)name;return 0
 
 #define PE_PACKS_DIR      "packs"
 #define PE_MAX_PACKS      16
-#define PE_MAX_CHARS      64            /* per pack */
+#define PE_MAX_CHARS      256           /* per pack; one import pack holds a game's every character, in both fits */
 #define PE_ID_MAX         31
 #define PE_KEY_MAX        63
 #define PE_FOLDER_MAX     47
@@ -118,7 +119,7 @@ static int pe_pack_file(const PePack *p, const char *name, unsigned char **data,
         FILE *f;
         long n;
         snprintf(path, sizeof path, "%s/%s", p->path, name);
-        if (!(f = fopen(path, "rb"))) return 0;
+        if (!(f = pe_file_open(path, "rb"))) return 0;
         fseek(f, 0, SEEK_END);
         n = ftell(f);
         fseek(f, 0, SEEK_SET);
@@ -143,7 +144,7 @@ static int pe_pack_exists(const PePack *p, const char *name) {
         char path[1300];
         FILE *f;
         snprintf(path, sizeof path, "%s/%s", p->path, name);
-        if (!(f = fopen(path, "rb"))) return 0;
+        if (!(f = pe_file_open(path, "rb"))) return 0;
         fclose(f);
         return 1;
     }

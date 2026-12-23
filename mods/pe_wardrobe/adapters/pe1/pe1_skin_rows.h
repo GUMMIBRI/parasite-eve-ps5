@@ -10,10 +10,11 @@
 #include "pe1/game_state.h"
 #include "pe1/player_entity.h"
 #include "pe1/scene_assets.h"
+#include "pe_tex_api.h"
 
 void pe_log(const char *tag, const char *fmt, ...);   /* pe_mod_host.h; the fixture stubs it */
 
-#define PE_MAX_SKINS     64
+#define PE_MAX_SKINS     1024        /* as many as the Wardrobe lists (pe_wardrobe.c); their files load when worn */
 #define PE_ROWS_PER_BANK 48
 #define PE_ROOM_SLOT0    24          /* room animation rows: bank_rows[0][24..47] */
 #define PE_ROOM_SLOTS    24
@@ -29,6 +30,11 @@ typedef struct {
     PeBlob model, tex, day[9], rooms;
     u32 nrooms;
     int gun_part;
+    PeTexHold texture;      /* its place in the shared texture memory (pe1_skin_texture.h) */
+    u16 *faces;             /* the model's faces' own page and palette words, once it has been moved there */
+    int idle;               /* frames its place has gone unused */
+    int pages;              /* its texture's pages (host/pe_skin_pages.h) */
+    int no_place;           /* several pages, and no place for them at the last try: not worn */
 } PeSkin;
 
 static PeSkin s_skin[PE_MAX_SKINS];
@@ -137,17 +143,22 @@ static void *pe_room_copy(const PeSkin *k, const void *p) {
 #define PE_HOLD_MAX (12u + (3u + 64u * 3u) * 4u)
 static u8 s_hold[PE_ROWS_PER_BANK + 1][PE_HOLD_MAX];   /* one per slot, the last for a running row */
 
+/* These buffers are independent allocations. Compare native addresses instead
+ * of relational pointers across objects, and never form a null/end pointer. */
+static int pe_address_in(const void *p, const void *base, size_t size) {
+    uintptr_t at = (uintptr_t)p, begin = (uintptr_t)base;
+    return p && base && at >= begin && at - begin < size;
+}
 static int pe_is_hold(const void *p) {
-    return (const u8 *)p >= s_hold[0] && (const u8 *)p < s_hold[0] + sizeof s_hold;
+    return pe_address_in(p, &s_hold, sizeof s_hold);
 }
 
 static int pe_ours(const PeSkin *k, const void *p) {
-    const u8 *b = p;
-    int d;
     if (pe_is_hold(p)) return 1;
-    if (b >= k->model.data && b < k->model.data + k->model.size) return 1;
-    if (k->nrooms && b >= k->rooms.data && b < k->rooms.data + k->rooms.size) return 1;
-    for (d = 1; d <= 8; ++d) if (b >= k->day[d].data && b < k->day[d].data + k->day[d].size) return 1;
+    if (pe_address_in(p, k->model.data, k->model.size)) return 1;
+    if (k->nrooms && pe_address_in(p, k->rooms.data, k->rooms.size)) return 1;
+    for (int d = 1; d <= 8; ++d)
+        if (pe_address_in(p, k->day[d].data, k->day[d].size)) return 1;
     return 0;
 }
 

@@ -1,12 +1,14 @@
 /* Model decode and model view, on a synthetic room (no disc, no game): one textured quad standing in
  * the z-y plane, a 16-bit texture half red and half see-through, an idle row. */
 #include <assert.h>
+#include <SDL3/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "pe_disc_assets.h"
 #include "pe_model.h"
 #include "pe_model_view.h"
+#include "pe_skin_pages.h"
 
 void pe_mod_log(const char *mod, const char *fmt, ...) { (void)mod; (void)fmt; }
 int pe_disc_room(int map, PeRoomBlobs *out) { (void)map; memset(out, 0, sizeof *out); return 0; }
@@ -16,10 +18,9 @@ void pe_disc_room_free(PeRoomBlobs *r) { free(r->data); free(r->texture); free(r
 static int real_assets;
 int pe_mod_path(char *out, size_t size, const char *file) {
     const char *root = getenv(real_assets ? "PE_MODEL_SKIN_ROOT" : "PE_MODEL_TEST_DIR");
-    const char *name = strrchr(file, '/');
     if (!root) return -1;
     if (real_assets) return snprintf(out,size,"%s/%s",root,file) < (int)size ? 0 : -1;
-    return snprintf(out,size,"%s/model-fixture-%s",root,name ? name+1 : file) < (int)size ? 0 : -1;
+    return snprintf(out,size,"%s/model-fixture/%s",root,file) < (int)size ? 0 : -1;
 }
 
 /* A character pack's files ("@" folders), as the Wardrobe's pack reader hands them over. */
@@ -143,6 +144,34 @@ static void test_all_animations(uint8_t *data, unsigned size, uint8_t *tex, unsi
     assert(pe_model_decode(&room, 0, &m));
     assert(!m.anim && !m.anims && pe_model_anim_count(&m) == 1 && pe_model_frames_of(&m, 0) == 1);
     pe_model_free(&m);
+}
+
+/* A costume whose texture has a second page: its picture and colours go where its faces name them, for a
+ * player only, and one whose ending lies about its size is read as having none. */
+static void test_second_page(uint8_t *data, unsigned size, const uint8_t *tex, unsigned tex_size) {
+    const unsigned total = tex_size + PE_SKIN_PAGE_BYTES + PE_SKIN_PAGES_END;
+    uint8_t *file = calloc(total, 1);
+    PeRoomBlobs room = {NULL, file, data, 0, total, size};
+    PeModel m;
+    unsigned i;
+    assert(file);
+    memcpy(file, tex, tex_size);
+    for (i = 0; i < PE_SKIN_PAGE_HALFWORDS; ++i) w16(file, tex_size + 2 * i, i & 0xFFFF);
+    for (i = 0; i < PE_SKIN_PAGE_COLOURS; ++i) w16(file, tex_size + 2 * (PE_SKIN_PAGE_HALFWORDS + i), 0x4000 + i);
+    memcpy(file + total - 8, "PEXT", 4); w32(file, total - 4, 1);
+    assert(pe_skin_pages(file, total) == 2);
+    assert(pe_model_decode_player(&room, &m));
+    for (i = 0; i < PE_SKIN_PAGE_HALFWORDS; ++i) assert(m.vram[(256 + i / 64) * 1024 + 896 + i % 64] == (i & 0xFFFF));
+    for (i = 0; i < PE_SKIN_PAGE_COLOURS; ++i) assert(m.vram[(450 + i / 256) * 1024 + i % 256] == 0x4000 + i);
+    assert(m.vram[640] == 0x001F);                                      /* the file's own picture too */
+    pe_model_free(&m);
+    assert(pe_model_decode(&room, 0, &m) && !m.vram[450 * 1024 + 1]);   /* an enemy's file has no pages */
+    pe_model_free(&m);
+    w32(file, total - 4, 7);
+    assert(pe_skin_pages(file, total) == 0);
+    assert(pe_model_decode_player(&room, &m) && !m.vram[450 * 1024 + 1]);
+    pe_model_free(&m);
+    free(file);
 }
 
 /* A held object (a gun) stored upright, as the hand holds it, is drawn laid level with its grip down;
@@ -395,17 +424,33 @@ int main(void) {
     /* Cache keys include folder contents and retain their own folder string. */
     char path[1200], folder[32]="first";
     FILE *file;
-    assert(!pe_mod_path(path,sizeof path,"model.bin"));
-    file=fopen(path,"wb"); assert(file); assert(fwrite(data,1,sizeof data,file)==sizeof data); fclose(file);
-    assert(!pe_mod_path(path,sizeof path,"texture.bin"));
-    file=fopen(path,"wb"); assert(file); assert(fwrite(tex,1,sizeof tex,file)==sizeof tex); fclose(file);
+    for (int i=0;i<2;++i) {
+        char rel[128];
+        snprintf(rel,sizeof rel,"pe_skins/%s",i ? "second" : "first");
+        assert(!pe_mod_path(path,sizeof path,rel) && SDL_CreateDirectory(path));
+        snprintf(rel,sizeof rel,"pe_skins/%s/model.bin",i ? "second" : "first");
+        assert(!pe_mod_path(path,sizeof path,rel));
+        file=fopen(path,"wb");assert(file && fwrite(data,1,sizeof data,file)==sizeof data);fclose(file);
+        snprintf(rel,sizeof rel,"pe_skins/%s/texture.bin",i ? "second" : "first");
+        assert(!pe_mod_path(path,sizeof path,rel));
+        file=fopen(path,"wb");assert(file && fwrite(tex,1,sizeof tex,file)==sizeof tex);fclose(file);
+    }
     PeModelSource src={.kind=PE_MODEL_SKIN,.folder=folder};
     const PeModel *first=pe_model_load(&src); assert(first && first->anim && first->vram);
     strcpy(folder,"second"); const PeModel *second=pe_model_load(&src); assert(second && second!=first);
     src.folder="first"; assert(pe_model_load(&src)==first);
     pe_model_release_all();
-    pe_mod_path(path,sizeof path,"model.bin"); remove(path);
-    pe_mod_path(path,sizeof path,"texture.bin"); remove(path);
+    for (int i=0;i<2;++i) {
+        const char *files[]={"model.bin","texture.bin",".pe-skin.lock"};
+        for (int j=0;j<3;++j) {
+            char rel[128];snprintf(rel,sizeof rel,"pe_skins/%s/%s",i ? "second" : "first",files[j]);
+            assert(!pe_mod_path(path,sizeof path,rel) && SDL_RemovePath(path));
+        }
+        char rel[128];snprintf(rel,sizeof rel,"pe_skins/%s",i ? "second" : "first");
+        assert(!pe_mod_path(path,sizeof path,rel) && SDL_RemovePath(path));
+    }
+    assert(!pe_mod_path(path,sizeof path,"pe_skins") && SDL_RemovePath(path));
+    assert(!pe_mod_path(path,sizeof path,"") && SDL_RemovePath(path));
     assert(!pe_model_load(&src));             /* missing assets fail cleanly */
     src.folder=NULL; src.map=12;
     assert(!pe_model_load(&src) && player_reads==1); /* no disc: no live actor fallback */
@@ -442,6 +487,9 @@ int main(void) {
     }
     test_all_animations(data, sizeof data, tex, sizeof tex);
     test_held_laid_level();
+    memset(data,0,sizeof data); build_data(data); build_texture(tex);
+    w32(data,0x144,MODEL); data[0x16B]=99;          /* a player's: slot 0, its idle row */
+    test_second_page(data, sizeof data, tex, sizeof tex);
     test_damaged_data();
     puts("Model checks passed: decode, slot lookup, idle row, all animations (enemies and players), held models laid level, damaged data, fit, texture, see-through texels, turning, silhouette.");
     return 0;

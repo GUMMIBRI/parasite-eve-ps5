@@ -1,42 +1,3 @@
-# Parasite Eve — PS5 Beta
-
-Native PS5 homebrew adaptation of [Parasite Eve PC](https://github.com/khasinski/parasite-eve-pc), using the public PsyZ / SDL3 GPU stack. **Beta 1** is for community testing; full-game stability and experimental checkpoints are not certified.
-
-![Theater exterior in widescreen](docs/images/ps5-theater-widescreen.png)
-
-*Theater exterior in widescreen (owner-supplied capture). This retained capture is not tied to the latest beta build.*
-
-## Download and install
-
-Get the PS5 app from [PS5 beta releases](https://github.com/GUMMIBRI/parasite-eve-ps5/releases). Bring your own North American disc images and any compatible optional texture packs; game assets and personal saves are not distributed.
-
-- Copy `PS5GameTest` into your `homebrew` folder.
-- Copy `parasite-eve` into `/mnt/usb0/`.
-
-The app may live at `/data/homebrew/PS5GameTest` while assets stay on USB. `/data/parasite-eve` is also supported. Existing explicit saved paths take precedence. The public asset folder is a layout for your own files, not a bundled game or HD pack.
-
-## Included PS5 work
-
-Native hardware rendering; widescreen and display preferences; optional HD background and character-texture paths; Original / Modern / Retro font choices; bounded particle materials and lighting; normal memory-card routing; and experimental typed checkpoints. Graphics / Mods / Save states / Cheats / Controls / System remain the main tabs. Fresh-install cheats are off.
-
-Analytic materials cover specific P109/P115/P117/P118 sources, including the first-theater CrossFlare. They are enabled by Hybrid/New particle modes, retain original sprites and do not establish Alligator attack coverage. Character textures are not replacement meshes. No DLSS or ray-tracing support is promised.
-
-Checkpoints require compatible resources, settings, scene and the same launch; unsupported owners reject. PM30 checkpoints are incompatible with older checkpoint versions. Normal card saves remain separate. The newest beta derivative requires human console verification; prior owner tests demonstrated boot/gameplay on earlier builds. Compilation and package audits do not establish appearance, performance or reliable capture/restore.
-
-## Source and upstream
-
-The repository base is synced through upstream `0ce223f5a` (0.10). The beta binary uses the separately pinned and reviewed native recipe; the repository sync is not a claim that every 0.10 change is in that binary.
-
-Current PS5 source, pins, notices and build instructions are under [platform/ps5/native-gpu](platform/ps5/native-gpu). Some original-data inputs must be generated locally from authorized owner input; these are omitted from Git and missing input fails clearly. No proprietary Sony SDK or system modules are included. Existing license and original-source limitations remain explicit.
-
-Earlier contribution [PR #42](https://github.com/khasinski/parasite-eve-pc/pull/42) was merged upstream. Newer changes are offered separately for review; PS5-gated implementations do not automatically enable PC features.
-
-See [beta notes](docs/PS5_BETA.md), [contribution policy](CONTRIBUTING.md), [license](LICENSE.md) and [third-party notices](THIRD_PARTY_NOTICES.md).
-
----
-
-## Upstream PC documentation
-
 # Parasite Eve
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/bQkCVvrkem)
@@ -95,6 +56,8 @@ or pauses the movie as usual.
 For smoother motion, enable **Escape → Graphics → Gameplay display → 60 Hz (interpolated)**. This optional setting smooths models and camera movement while keeping the original game speed. It is off by default.
 
 **Escape → Graphics → VSync** offers Auto, On and Off. Auto synchronizes near 60 Hz and uses a frame limiter on other displays; On prevents tearing at any refresh rate. Game speed stays the same.
+
+**Escape → Graphics → Skip intro** (off by default) starts the game at the title screen, without the publisher logo and the opening movie. The movie still plays when the title is left idle.
 
 For text, **F1 → Font** offers Original, Pixel Sans, Departure Mono and Plain Sans. The separate [Translator](localization/translator/README.md) can create and edit language packs.
 
@@ -157,12 +120,14 @@ Cross-compilation support for the open-source PS5 payload SDK (`-DPE_PS5_GAME=ON
 For development details, see [code organization](docs/CODE_ORGANIZATION.md).
 [Parasite Eve Lighting Lab](tools/lighting-editor/README.md) is a separate desktop tool for experimenting with room lighting. Download it from [Releases](https://github.com/khasinski/parasite-eve-pc/releases). Lighting profiles are not yet used in the game.
 
-<!-- gummibri-kofi -->
-## Support GUMMIBRI's port work
+### Editing resident gameplay tables
 
-If you would like to support GUMMIBRI's work on this fork, [buy a coffee on Ko-fi](https://ko-fi.com/gummibri). Support is optional.
+Export the item records, seven stat growth curves, level stats, cumulative experience and parasite spell definitions from your own disc. Use the same disc version you plan to play.
 
-[<img src="https://raw.githubusercontent.com/GUMMIBRI/parasite-eve-ps5/main/docs/support/kofi.svg" alt="Scan to support GUMMIBRI on Ko-fi" width="160" height="160">](https://ko-fi.com/gummibri)
+```sh
+python3 tools/resident_tables.py export "/path/to/disc1.cue" gameplay.json
+# Edit the named fields in gameplay.json, then compile the tables.
+python3 tools/resident_tables.py compile gameplay.json gameplay.dat
+```
 
-https://ko-fi.com/gummibri
-<!-- /gummibri-kofi -->
+Set `PE_RESIDENT_TABLES` to the absolute path of `gameplay.dat` when launching the game. Unset it to use the disc tables again. Array positions preserve the item, level and spell indices used by the game.

@@ -82,6 +82,19 @@ elseif(MSVC)
     add_compile_options("$<$<COMPILE_LANGUAGE:C>:/Gy>" "$<$<COMPILE_LANGUAGE:C>:/Gw>")
 endif()
 
+# Instrument our code and isolated fixtures, leaving the SDK/SDL dependency
+# build unchanged. This option is separate from coverage and release builds.
+option(PE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+if(PE_SANITIZERS)
+    if(NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" OR WIN32 OR PE_PS5_GAME)
+        message(FATAL_ERROR "PE_SANITIZERS requires a native Unix GCC/Clang build")
+    endif()
+    # Use the usual sanitizer debug optimization level. The isolated fixtures
+    # include whole original modules and rely on eliminating unused hook paths.
+    add_compile_options(-O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+    add_link_options(-fsanitize=address,undefined -fno-sanitize-recover=all)
+endif()
+
 # Whole original modules may contain entry points not yet called by each test.
 # Keep function-level linking instead of splitting source files for test targets.
 if(APPLE)
@@ -527,7 +540,7 @@ set(PE_COMMON_GAME_OBJECTS
     $<TARGET_OBJECTS:parasite-eve-original-e08>)
 if(PE_MODS)
     add_subdirectory(mods)
-    list(APPEND PE_COMMON_GAME_OBJECTS $<TARGET_OBJECTS:pe-mods>)
+    list(APPEND PE_COMMON_GAME_OBJECTS ${pe_mod_runtime_objects})
 endif()
 # What the shared game objects need beyond psyz: zipped .pelang files are read with the mod
 # downloads' zip reader (mods/pe_lang/pe_lang_bundle.c).
@@ -763,6 +776,11 @@ add_library(parasite-eve-original-actor-animation OBJECT
 pe_configure_object_library(parasite-eve-original-actor-animation)
 
 if(BUILD_TESTING)
+    add_executable(test-state-bank-sources tests/state_bank_sources.c
+        platform/ps5/native-gpu/state/pe_state_bank_sources.c)
+    target_include_directories(test-state-bank-sources PRIVATE include platform/ps5/native-gpu/state)
+    add_test(NAME state-bank-sources COMMAND test-state-bank-sources)
+
     add_executable(test-original-actor-animation tests/original_actor_animation.c
         $<TARGET_OBJECTS:parasite-eve-test-disc>
         $<TARGET_OBJECTS:parasite-eve-original-akao>
@@ -839,6 +857,11 @@ if(BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/chinatown_interpolation.py $<TARGET_FILE:parasite-eve-pc>)
         set_tests_properties(original-game-chinatown-interpolation PROPERTIES SKIP_RETURN_CODE 77
             TIMEOUT 180 LABELS "game-assets;gpu")
+        # --skip-intro: the same title, without the publisher logo and the opening movie.
+        add_test(NAME original-game-skip-intro COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/skip_intro.py $<TARGET_FILE:parasite-eve-pc>)
+        set_tests_properties(original-game-skip-intro PROPERTIES SKIP_RETURN_CODE 77
+            TIMEOUT 600 LABELS "game-assets")
         # Mouse support on the disc: the title, dialogue, the name entry, the Triangle and battle menus.
         add_test(NAME original-game-mouse COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/tests/mouse_game.py $<TARGET_FILE:parasite-eve-pc>
@@ -860,11 +883,19 @@ if(BUILD_TESTING)
                 TIMEOUT 3600 LABELS "game-assets;mods;slow")
             # An imported enemy (PE_TEST_ENEMY_PACK, built from the player's own files) in M075's
             # fight: it appears, attacks with its pack's damage, is hurt and dies; the battle is won.
+            # Then M118, whose opening line waits for the player: it joins late and still wins.
             add_test(NAME enemy-import-nemesis COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_SOURCE_DIR}/tests/enemy_import_nemesis.py $<TARGET_FILE:parasite-eve-pc>
                 ${CMAKE_BINARY_DIR}/enemy-import-nemesis-evidence)
             set_tests_properties(enemy-import-nemesis PROPERTIES SKIP_RETURN_CODE 77
-                TIMEOUT 900 LABELS "game-assets;mods")
+                TIMEOUT 1500 LABELS "game-assets;mods")
+            # The same pack in every fight of the list: joining leaves the room's picture whole
+            # (its texture goes to VRAM the room is not using).
+            add_test(NAME enemy-import-rooms COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_SOURCE_DIR}/tests/enemy_import_rooms.py $<TARGET_FILE:parasite-eve-pc>
+                ${CMAKE_BINARY_DIR}/enemy-import-rooms-evidence)
+            set_tests_properties(enemy-import-rooms PROPERTIES SKIP_RETURN_CODE 77
+                TIMEOUT 3600 LABELS "game-assets;mods;slow")
         endif()
         if(PE_MODS AND "pe_lang" IN_LIST PE_MOD_LIST)
             # The text renderer with language packs made from the disc: stretches, name letters,
@@ -1199,6 +1230,9 @@ if(BUILD_TESTING)
             ${CMAKE_SOURCE_DIR}/tests/hd_hot_apply.py $<TARGET_FILE:parasite-eve-pc> --inactive-atlas-only)
         set_tests_properties(original-game-hd-inactive-atlas PROPERTIES SKIP_RETURN_CODE 77
             TIMEOUT 240 LABELS "game-assets;gpu;hd-assets")
+        add_test(NAME hd-widescreen-phase-sidecar COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tests/widescreen_phase_sidecar.py)
+        set_tests_properties(hd-widescreen-phase-sidecar PROPERTIES SKIP_RETURN_CODE 77)
         add_test(NAME original-game-hd-widescreen COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/tests/hd_widescreen.py $<TARGET_FILE:parasite-eve-pc>)
         set_tests_properties(original-game-hd-widescreen PROPERTIES SKIP_RETURN_CODE 77
@@ -1350,6 +1384,8 @@ if(BUILD_TESTING)
     set_tests_properties(original-m430-cruiser-load PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60
         LABELS "game-assets;room" ENVIRONMENT "PSYZ_HEADLESS=1;SDL_AUDIODRIVER=dummy")
     add_test(NAME original-callback-allocation-failure COMMAND test-original-actor-animation --callback-allocation-failure)
+    add_test(NAME original-room-archive COMMAND test-original-actor-animation --room-archive)
+    set_tests_properties(original-room-archive PROPERTIES SKIP_RETURN_CODE 77 LABELS "game-assets")
     add_test(NAME original-m273-landing-cycle COMMAND test-original-actor-animation --m273-landing-cycle)
     add_test(NAME original-m273-effect-pointers COMMAND test-original-actor-animation --m273-effect-pointers)
     add_test(NAME original-m273-attack-timing COMMAND test-original-actor-animation --m273-attack-timing)
@@ -1497,6 +1533,11 @@ if(BUILD_TESTING)
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/third_party/psyz/psyz/tests"
             FAIL_REGULAR_EXPRESSION "ztest: 0 passed|[1-9][0-9]* skipped"
             ENVIRONMENT "PSYZ_HEADLESS=gpu;SDL_AUDIO_DRIVER=dummy;PSYZ_VSYNC_LIMITLESS=1")
+        add_test(NAME original-gpu-movie-frames COMMAND test-psyz-interpolation --filter=gpu::movie_frame*)
+        set_tests_properties(original-gpu-movie-frames PROPERTIES TIMEOUT 90 LABELS "gpu"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+            FAIL_REGULAR_EXPRESSION "ztest: 0 passed|[1-9][0-9]* skipped"
+            ENVIRONMENT "PSYZ_HEADLESS=gpu;SDL_AUDIO_DRIVER=dummy;PSYZ_VSYNC_LIMITLESS=1")
         add_test(NAME original-gpu-native-attributes COMMAND test-psyz-interpolation --filter=gpu::ps1_polygon_attribute_gradients)
         set_tests_properties(original-gpu-native-attributes PROPERTIES TIMEOUT 90 LABELS "gpu"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/third_party/psyz/psyz/tests"
@@ -1527,10 +1568,12 @@ if(BUILD_TESTING)
             --filter=gpu::widescreen_hd_extension_is_display_only)
         add_test(NAME original-gpu-hd-layer-edges COMMAND test-psyz-interpolation
             --filter=gpu::hd_room_layers_keep_shared_cutout_edges_opaque)
-        set_tests_properties(original-gpu-hd-layer-edges PROPERTIES
+        add_test(NAME original-gpu-hd-widescreen-hairlines COMMAND test-psyz-interpolation
+            --filter=gpu::hd_room_layers_have_no_hairlines_on_a_widescreen_grid)
+        set_tests_properties(original-gpu-hd-layer-edges original-gpu-hd-widescreen-hairlines PROPERTIES
             FAIL_REGULAR_EXPRESSION "ztest: 0 passed|[1-9][0-9]* skipped")
         set_tests_properties(original-gpu-hd-coverage original-gpu-hd-reference original-gpu-hd-extension
-            original-gpu-hd-layer-edges PROPERTIES
+            original-gpu-hd-layer-edges original-gpu-hd-widescreen-hairlines PROPERTIES
             TIMEOUT 90 LABELS "gpu"
             WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/third_party/psyz/psyz/tests"
             SKIP_REGULAR_EXPRESSION "requires SDL GPU"
@@ -1560,6 +1603,12 @@ if(BUILD_TESTING)
         $<TARGET_OBJECTS:parasite-eve-original-pad>
         $<TARGET_OBJECTS:parasite-eve-original-actor-animation>
         $<TARGET_OBJECTS:parasite-eve-original-akao>)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME resident-gameplay-edit COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/resident_tables.py $<TARGET_FILE:test-original-stat-assets>
+            $<TARGET_FILE:parasite-eve-pc>)
+        set_tests_properties(resident-gameplay-edit PROPERTIES SKIP_RETURN_CODE 77 LABELS "game-assets")
+    endif()
     set_tests_properties(original-game-stat-assets PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
     # Original-module integration runs without creating a window or GPU device.
